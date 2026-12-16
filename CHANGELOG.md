@@ -1,0 +1,14 @@
+# Changelog
+
+## [0.1.0]
+
+- First release candidate: floating, draggable selection Q&A with multi-turn streaming that stays out of the main session.
+- Added one-key explanation, explicit paste for missing selections, and a source-scope hint before submission.
+- Model settings are stored in the user's Pi agent directory; the default follows the current main model.
+- Quick explain is now a two-step, editable suggestion instead of a hidden fixed prompt.
+- Ctrl+E offers a choice of how much to carry back into the main editor; the default remains the last answer only.
+- Waiting indicator shows elapsed time and the cancel hint.
+- Thinking level for the explanation model: Shift+Tab cycles it (pi's own key, honoured if remapped) and Alt+T opens a picker. The list is derived from the current model with pi's rules, so it changes when the model changes; a saved tier is clamped to the nearest supported one on a model that lacks it.
+- The overlay is drawn on an opaque surface with an accent border, so it stands out from the transcript behind it. Colours come from the active theme; no hardcoded values.
+- Submitting is refused when the terminal is too small to show the source — now also when the terminal was resized since the last repaint — and blank Enter recovers after an error.
+- English interface and prompts. Licensed under MIT.

@@ -1,0 +1,28 @@
+{
+  "name": "pi-ask-selection",
+  "version": "0.1.0",
+  "description": "Ask about selected text in a floating Pi side chat without adding turns to the main session.",
+  "license": "MIT",
+  "author": "Eliclx",
+  "keywords": ["pi-package", "pi", "extension", "tui"],
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "files": ["src/", "README.md", "CHANGELOG.md", "LICENSE"],
+  "pi": { "extensions": ["./src/index.ts"] },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-tui": "^1.10.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "22.19.0",
+    "typescript": "5.9.3"
+  }
+}

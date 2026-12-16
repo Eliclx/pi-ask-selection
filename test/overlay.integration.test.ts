@@ -1,0 +1,624 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, before, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { initTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { TuiAltScreen, type Component, type OverlayHandle, type Terminal } from "@earendil-works/pi-tui";
+import register from "../src/index.ts";
+import { overlayWidth } from "../src/overlay_geometry.ts";
+
+type OverlayFactory = Parameters<ExtensionContext["ui"]["custom"]>[0];
+type Request = Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[1];
+
+// Model records as pi keeps them: `reasoning` and `thinkingLevelMap` drive which thinking levels exist.
+// `main` supports every tier (xhigh/max mapped); `fast` has no xhigh/max; `out-of-scope` cannot think at all.
+const mainModel: DemoModel = { provider: "demo", id: "main", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" } };
+const fastModel: DemoModel = { provider: "demo", id: "fast", reasoning: true, thinkingLevelMap: { xhigh: null, max: null } };
+const secretModel: DemoModel = { provider: "demo", id: "out-of-scope", reasoning: false };
+const selectedText = "This phrase belongs to a chat message";
+const reply = Array.from({ length: 32 }, (_, i) => `Answer line ${i + 1}`).join("\n\n");
+const noop = () => {};
+
+/**
+ * pi's real KeybindingsManager, so `app.thinking.cycle` resolves to whatever the user's keybindings
+ * say (shift+tab by default). It is only re-exported as a *type* from the package root and deep imports
+ * are blocked by the `exports` map, so this loads it by file path — the same way the visual snapshot
+ * reaches the live Theme. Tests only; the product code never does this. No fallback: if pi's module
+ * cannot be loaded the tests must fail loudly rather than silently test a hard-coded key.
+ */
+const keybindingsModule = (async () => {
+	const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+	return import(pathToFileURL(join(piEntry, "..", "core", "keybindings.js")).href);
+})();
+
+/** Drives the real Pi fullscreen renderer with a scripted model. */
+type DemoModel = { provider: string; id: string; reasoning: boolean; thinkingLevelMap?: Record<string, string | null> };
+
+function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTheme?: Theme; base?: Component } = {}) {
+	const { KeybindingsManager } = keybindingsSync;
+	const directory = mkdtempSync(join(tmpdir(), "ask-selection-integration-"));
+	process.env.PI_CODING_AGENT_DIR = directory;
+	let input = (_: string) => {};
+	const terminal = {
+		rows: 30, columns: 80, kittyProtocolActive: false,
+		start: (callback: (data: string) => void) => { input = callback; },
+		write: noop, stop: noop, showCursor: noop, hideCursor: noop,
+	};
+	const tui = new TuiAltScreen(terminal as unknown as Terminal);
+	let source: string | undefined;
+	Object.defineProperty(tui, "getActiveSelectionText", { value: () => source });
+	let handle: OverlayHandle;
+	let open: () => Promise<void>;
+	const requests: Array<{ id: string; request: Request; signal: AbortSignal | undefined; streamOptions?: { reasoning?: string } }> = [];
+	const notices: string[] = [];
+	const pasted: string[] = [];
+	/** Each call pops the next scripted behaviour; the default completes immediately with `reply`. */
+	const behaviours: Array<(signal: AbortSignal | undefined) => AsyncGenerator> = [];
+	const context = {
+		mode: "tui",
+		model: mainModel,
+		scopedModels: options.scopedModels ?? [],
+		sessionManager: {
+			getBranch: () => [{ type: "message", message: { role: "assistant", content: `${selectedText} — main-chat background` } }],
+		},
+		modelRegistry: {
+			find: (_: string, id: string) => [mainModel, fastModel, secretModel].find((model) => model.id === id),
+			getAvailable: () => [mainModel, fastModel, secretModel],
+			async *streamSimple(model: typeof mainModel, request: Request, streamOptions?: { signal?: AbortSignal; reasoning?: string }) {
+				requests.push({ id: model.id, request, signal: streamOptions?.signal, streamOptions });
+				const behaviour = behaviours.shift();
+				if (behaviour) {
+					yield* behaviour(streamOptions?.signal);
+					return;
+				}
+				yield { type: "done", message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } };
+			},
+		},
+		ui: {
+			notify: (message: string) => { notices.push(message); },
+			pasteToEditor: (text: string) => { pasted.push(text); },
+			custom: (factory: OverlayFactory, settings: { overlayOptions?: object }) => new Promise((resolve) => {
+				const keybindings = new KeybindingsManager({}, join(directory, "keybindings.json"));
+				const component = factory(tui, options.realTheme ?? { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text } as never, keybindings as never, (value) => {
+					handle.hide();
+					resolve(value);
+				});
+				assert.ok(!(component instanceof Promise));
+				handle = tui.showOverlay(component as never, settings.overlayOptions as never);
+				// Render synchronously so the first frame exists before any assertion reads it.
+				tui.renderNow();
+			}),
+		},
+	};
+	register({ registerShortcut: noop, registerCommand: (_name, command) => {
+		open = async () => { await command.handler("", context as never); };
+	} } as Pick<ExtensionAPI, "registerShortcut" | "registerCommand"> as ExtensionAPI);
+	if (options.realTheme === undefined) initTheme("dark");
+	if (options.base) tui.addChild(options.base);
+	tui.start();
+	const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const key = (data: string) => input(data);
+	const mouse = (button: number, x: number, y: number, suffix = "M") => input(`\x1b[<${button};${x + 1};${y + 1}${suffix}`);
+	const bounds = () => { tui.renderNow(); assert.ok(tui.hasOverlay(), "overlay is open"); return handle.getBounds()!; };
+	const screen = () => {
+		tui.renderNow();
+		// Pi ends every cell run with a style/hyperlink reset; strip them so `includes()` sees the text.
+		return tui.getScreenLines().map((line) => line.replace(/\x1b\[[0-9;]*m|\x1b\]8;;\x07/g, ""));
+	};
+	const text = (value: unknown) => JSON.stringify(value);
+	const select = (value: string | undefined) => { source = value; };
+	const resize = (rows: number) => { terminal.rows = rows; };
+	const rawScreen = () => { tui.renderNow(); return tui.getScreenLines(); };
+	return { tui, requests, notices, behaviours, pasted, open: () => open!(), flush, key, mouse, bounds, screen, rawScreen, text, select, resize,
+		settings: () => JSON.parse(readFileSync(join(directory, "ask-selection.json"), "utf8")),
+		close: () => {
+			tui.stop();
+			delete process.env.PI_CODING_AGENT_DIR;
+			rmSync(directory, { recursive: true, force: true });
+		} };
+}
+
+const harnesses: ReturnType<typeof setup>[] = [];
+/** pi's manager, loaded once before the first test runs (see `before`). */
+let keybindingsSync: { KeybindingsManager: new (userBindings?: object, configPath?: string) => { getKeys(action: string): string[] } };
+
+function create(options?: Parameters<typeof setup>[0]) {
+	if (!keybindingsSync) throw new Error("keybindings module not loaded: the `before` hook did not run");
+	const harness = setup(options);
+	harnesses.push(harness);
+	return harness;
+}
+before(async () => { keybindingsSync = await keybindingsModule; });
+afterEach(() => { for (const harness of harnesses.splice(0)) harness.close(); });
+
+/** A model that streams one visible chunk, then waits for the signal like a real provider would. */
+async function* streamThenHang(signal?: AbortSignal) {
+	yield { type: "text_delta", contentIndex: 0, delta: "Partial answer", partial: { role: "assistant", content: [{ type: "text", text: "Partial answer" }] } };
+	await new Promise<void>((resolve) => {
+		if (!signal) return;
+		if (signal.aborted) resolve();
+		else signal.addEventListener("abort", () => resolve(), { once: true });
+	});
+	yield { type: "error", reason: "aborted", error: { role: "assistant", content: [{ type: "text", text: "Partial answer" }], stopReason: "aborted" } };
+}
+
+test("Pi fullscreen overlay: source isolation, quick explanation, growth, drag and user settings", async () => {
+	const h = create();
+	try {
+		h.select(selectedText);
+		const first = h.open();
+		const initial = h.bounds();
+		// The declared rectangle is exactly the box: the overlay is not over-declared.
+		assert.ok(initial.height <= 6, `empty box is ${initial.height} rows`);
+		assert.equal(initial.width, overlayWidth(h.tui.terminal.columns), "rectangle width = box width");
+		assert.ok(h.screen().some((line) => line.includes("Enter to explain")));
+		h.mouse(0, initial.col + 7, initial.row);
+		h.mouse(32, 13, 4);
+		assert.deepEqual([h.bounds().col, h.bounds().row], [6, 4]);
+		h.mouse(0, 13, 4, "m");
+		assert.equal(h.requests.length, 0);
+		h.key("\r");
+		await h.flush();
+		assert.equal(h.requests.length, 0, "the first Enter only fills in the suggested question");
+		h.bounds();
+		assert.ok(h.screen().some((line) => line.includes("Enter to send")), "the box says how to send or edit it");
+		assert.ok(h.screen().some((line) => line.includes("Explain this passage")), "the suggested question is visible in the box");
+		h.key("\r");
+		await h.flush();
+		assert.equal(h.requests[0]?.id, mainModel.id);
+		assert.match(h.text(h.requests[0].request), /main-chat background/);
+		assert.match(h.text(h.requests[0].request), /Explain this passage in plain language/);
+		// Grows with the answer, capped at 60% of 30 rows = 18 rows.
+		assert.equal(h.bounds().height, 18);
+		assert.ok(h.screen().some((line) => line.includes("┃")));
+		h.key("\r");
+		await h.flush();
+		assert.equal(h.requests.length, 1, "blank follow-up does not call the model");
+		h.key("\x1bm");
+		h.bounds();
+		h.key("\x1b[B");
+		h.key("\r");
+		await h.flush();
+		assert.ok(h.notices.some((n) => n.includes("demo/fast")), "the switch is confirmed to the user");
+		assert.equal(h.settings().model, "demo/fast");
+		h.key("\x1b");
+		await first;
+
+		h.select(undefined);
+		const pasted = h.open();
+		h.bounds();
+		h.key("\r");
+		h.key("\x1b[200~explicitly pasted source\nline two\x1b[201~");
+		await h.flush();
+		assert.equal(h.requests.length, 1, "no selection or explicit paste alone does not submit");
+		h.key("\r");
+		await h.flush();
+		assert.equal(h.requests.length, 1, "first Enter only fills in the suggestion");
+		h.key("\r");
+		await h.flush();
+		assert.equal(h.requests[1]?.id, fastModel.id);
+		assert.match(h.text(h.requests[1].request), /explicitly pasted source/);
+		assert.doesNotMatch(h.text(h.requests[1].request), /main-chat background/);
+		assert.doesNotMatch(h.text(JSON.parse(h.text(h.requests[1].request)).messages), /<context>/);
+		h.key("\x1b");
+		await pasted;
+	} finally { /* afterEach closes */ }
+});
+
+test("switching the model inside one overlay applies to the very next question", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("first"); h.key("\r");
+	await h.flush();
+	h.key("\x1bm");
+	h.key("demo/fast");
+	h.bounds();
+	// The header still shows the *current* model, so only inspect the list body below it.
+	const listBody = h.screen().slice(h.bounds().row + 1);
+	assert.ok(listBody.some((line) => line.includes("demo/fast")), "filter keeps the chosen model in the list");
+	assert.ok(!listBody.some((line) => line.includes("demo/main")), "other models are filtered out of the list");
+	h.key("\r");
+	assert.equal(h.requests.length, 1, "choosing a model does not itself call the model");
+	assert.equal(h.screen().some((line) => line.includes("demo/fast")), true, "header shows the new model");
+	h.key("second"); h.key("\r");
+	await h.flush();
+	assert.deepEqual(h.requests.map((r) => r.id), [mainModel.id, fastModel.id]);
+	h.key("\x1b");
+	await opened;
+	assert.equal(h.settings().model, "demo/fast");
+});
+
+test("the model picker honours the session's scoped model list", async () => {
+	const h = create({ scopedModels: [{ model: fastModel }] });
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\x1bm");
+	h.key("\x1b[B");
+	h.bounds();
+	assert.ok(!h.screen().some((line) => line.includes("out-of-scope")), "models outside the session scope are not offered");
+	assert.ok(h.screen().some((line) => line.includes("demo/fast")));
+	h.key("\r");
+	h.key("q"); h.key("\r");
+	await h.flush();
+	assert.equal(h.requests[0]?.id, fastModel.id);
+	h.key("\x1b");
+	await opened;
+});
+
+test("Esc cancels a streaming answer, keeps the partial text and the next question still works", async () => {
+	const h = create();
+	h.behaviours.push(streamThenHang);
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("q"); h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 1);
+	h.key("\x1b");
+	await h.flush();
+	await h.flush();
+	assert.equal(h.requests[0].signal?.aborted, true, "Esc aborts the request signal");
+	assert.ok(h.screen().some((line) => line.includes("Partial answer")), "partial answer is kept");
+	assert.ok(h.screen().some((line) => line.includes("(cancelled)")));
+	h.key("again"); h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 2, "overlay is idle again and accepts the next question");
+	h.key("\x1b");
+	await opened;
+});
+
+test("Esc twice closes the overlay even when the provider ignores the abort signal", async () => {
+	const h = create();
+	/** Never settles: a provider that ignores `signal`. */
+	h.behaviours.push(() => (async function* () { await new Promise<void>(() => {}); yield; })());
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("q"); h.key("\r");
+	await h.flush();
+	h.key("\x1b");
+	await h.flush();
+	assert.equal(h.tui.hasOverlay(), true, "first Esc only requests cancellation");
+	h.key("\x1b");
+	await opened;
+	assert.equal(h.tui.hasOverlay(), false, "second Esc closes the overlay");
+	assert.equal(h.requests[0].signal?.aborted, true);
+});
+
+test("a terminal too small to preview the source refuses to submit it", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.resize(8);
+	h.bounds();
+	h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 0, "nothing is sent when the source cannot be shown");
+	h.key("\x1b");
+	await opened;
+});
+
+test("a pasted source gets a system prompt that does not claim a conversation context", async () => {
+	const h = create();
+	h.select(undefined);
+	const opened = h.open();
+	h.key("\x1b[200~pasted only\x1b[201~");
+	h.key("\r");
+	h.key("\r");
+	await h.flush();
+	const systemPrompt = String(h.requests[0].request.systemPrompt);
+	assert.match(systemPrompt, /pasted a passage/);
+	assert.doesNotMatch(systemPrompt, /<context>|selected a passage from a conversation/);
+	h.key("\x1b");
+	await opened;
+});
+
+test("the suggested question can be edited or cleared before it is sent", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\r");
+	await h.flush();
+	h.key("\x7f");
+	h.bounds();
+	assert.ok(!h.screen().some((line) => line.includes("Explain this passage")), "Backspace clears the suggestion");
+	assert.equal(h.requests.length, 0);
+	h.key("\r");
+	await h.flush();
+	h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 1, "a fresh Enter re-fills and the next Enter sends");
+	h.key("\x1b");
+	await opened;
+
+	const g = create();
+	g.select(selectedText);
+	const second = g.open();
+	g.key("\r");
+	g.key("why");
+	g.key("\r");
+	await g.flush();
+	assert.match(g.text(g.requests[0].request), /why/);
+	assert.doesNotMatch(g.text(g.requests[0].request), /Explain this passage/, "typing replaces the suggestion instead of appending to it");
+	g.key("\x1b");
+	await second;
+});
+
+test("the waiting indicator shows elapsed time and the cancel hint", async () => {
+	const h = create();
+	h.behaviours.push(streamThenHang);
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("q"); h.key("\r");
+	await h.flush();
+	assert.ok(h.screen().some((line) => line.includes("Esc cancels")), "the user is told how to cancel");
+	await new Promise((resolve) => setTimeout(resolve, 1100));
+	h.bounds();
+	assert.ok(h.screen().some((line) => /thinking 1s/.test(line)), "elapsed seconds appear while waiting");
+	h.key("\x1b");
+	await h.flush(); await h.flush();
+	assert.ok(!h.screen().some((line) => /thinking \d+s · Esc cancels/.test(line)), "the indicator goes away once the answer settles");
+	h.key("\x1b");
+	await opened;
+});
+
+test("Ctrl+E asks how much to carry back; the default is the last answer only", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("first"); h.key("\r");
+	await h.flush();
+	h.key("second"); h.key("\r");
+	await h.flush();
+	h.key("\x05");
+	h.bounds();
+	const body = h.screen().slice(h.bounds().row + 1);
+	assert.ok(body.some((line) => line.includes("last answer only")), "the insert menu is shown");
+	assert.ok(body.some((line) => line.includes("the whole exchange + the source passage")));
+	h.key("\r");
+	await opened;
+	const draft = h.pasted[0];
+	assert.ok(draft.includes("Q: second"), "the last answer is carried back");
+	assert.ok(!draft.includes("Q: first"), "earlier turns are not included by default");
+	assert.ok(!draft.includes("This phrase belongs"), "the source passage is not included by default");
+});
+
+test("Ctrl+E can carry the whole exchange, with or without the source passage", async () => {
+	const h = create();
+	h.select(selectedText);
+	let opened = h.open();
+	h.key("first"); h.key("\r");
+	await h.flush();
+	h.key("second"); h.key("\r");
+	await h.flush();
+	h.key("\x05");
+	h.key("\x1b[B");
+	h.key("\r");
+	await opened;
+	let draft = h.pasted[0];
+	assert.ok(draft.includes("Q: first") && draft.includes("Q: second"), "both turns are included");
+	assert.ok(!draft.includes("This phrase belongs to a chat message"), "the source is still excluded for 'all'");
+
+	h.select(selectedText);
+	opened = h.open();
+	h.key("only"); h.key("\r");
+	await h.flush();
+	h.key("\x05");
+	h.key("\x1b[B"); h.key("\x1b[B");
+	h.key("\r");
+	await opened;
+	draft = h.pasted[1];
+	assert.ok(draft.startsWith("About this passage:\nThis phrase belongs to a chat message"), "the source passage is included verbatim");
+	assert.ok(draft.includes("Q: only"));
+});
+
+test("Ctrl+E with no answers yet does nothing, and Esc in the insert menu keeps the overlay", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\x05");
+	h.bounds();
+	assert.equal(h.tui.hasOverlay(), true);
+	assert.ok(!h.screen().some((line) => line.includes("last answer only")), "no menu before there is an answer");
+	h.key("q"); h.key("\r");
+	await h.flush();
+	h.key("\x05");
+	h.key("\x1b");
+	h.bounds();
+	assert.equal(h.tui.hasOverlay(), true, "Esc cancels the menu without closing the overlay");
+	assert.ok(h.screen().some((line) => line.includes("Answer line 2")), "the conversation is still shown");
+	h.key("\x1b");
+	await opened;
+});
+
+/**
+ * Visual snapshot, off by default (`ASK_SELECTION_SNAPSHOT=1 node --test …`). Drives the real pipeline —
+ * extension → ctx.ui.custom → TuiAltScreen → compositor — with the real Pi theme, over a fake transcript,
+ * and writes an HTML rendering of the screen to /tmp/ask-selection-snapshot.html for a human to look at.
+ */
+test("snapshot: the overlay with its border and opaque surface, dark and light", { skip: !process.env.ASK_SELECTION_SNAPSHOT }, async () => {
+	const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	const cells = (line: string) => {
+		let fg = "var(--fg)", bg = "var(--bg)", out = "";
+		const re = /\x1b\[([0-9;]+)m|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)|([\s\S])/g; let m: RegExpExecArray | null;
+		while ((m = re.exec(line))) {
+			if (m[1] !== undefined) {
+				const p = m[1].split(";").map(Number);
+				if (p[0] === 0) { fg = "var(--fg)"; bg = "var(--bg)"; }
+				else if (p[0] === 39) fg = "var(--fg)"; else if (p[0] === 49) bg = "var(--bg)";
+				else if (p[0] === 38 && p[1] === 2) fg = `rgb(${p[2]},${p[3]},${p[4]})`;
+				else if (p[0] === 48 && p[1] === 2) bg = `rgb(${p[2]},${p[3]},${p[4]})`;
+				continue;
+			}
+			if (m[2] === undefined) continue; // OSC-8 hyperlink wrapper: no visible cell
+			out += `<span style="color:${fg};background:${bg}">${esc(m[2])}</span>`;
+		}
+		return out;
+	};
+	const transcript = [
+		"", "  You   22:41", "  can you explain what this clamp helper does and whether it",
+		"  handles NaN correctly?", "", "  pi    22:41",
+		"  It bounds a value between lo and hi. For NaN, both Math.max and",
+		"  Math.min return NaN, so NaN passes straight through — worth",
+		"  guarding at the call site if the input can be NaN.", "", "  " + "─".repeat(56), "  › ",
+	];
+	const base: Component = { render: (width: number) => transcript.map((l) => l.padEnd(width)), invalidate() {} };
+	const panels: string[] = [];
+	for (const name of ["dark", "light"] as const) {
+		initTheme(name);
+		// Resolve the package root from its public entry (deep imports and package.json are not exported;
+	// the product code therefore only ever uses public theme tokens). Snapshot-only, lazy.
+	const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+	const { theme: liveTheme } = await import(pathToFileURL(join(piEntry, "..", "modes", "interactive", "theme", "theme.js")).href);
+	const h = create({ realTheme: liveTheme, base });
+		h.resize(22);
+		h.select("const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));");
+		const opened = h.open();
+		h.key("what does NaN do here"); h.key("\r");
+		await h.flush();
+		const page = { dark: "#17181c", light: "#f4f4f5" }[name];
+		const fg = { dark: "#e3e4e8", light: "#2a2b2f" }[name];
+		panels.push(`<div class="term"><div class="bar">${name}</div><pre style="--bg:${page};--fg:${fg}">${h.rawScreen().map(cells).join("\n")}</pre></div>`);
+		h.key("\x1b"); h.key("\x1b");
+		await opened;
+	}
+	writeFileSync("/tmp/ask-selection-snapshot.html", `<meta charset="utf-8"><style>body{margin:0;padding:16px;background:#000;font-family:"JetBrains Mono","Cascadia Mono",Menlo,monospace;display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.term{border-radius:8px;overflow:hidden}.bar{font:12px sans-serif;color:#999;background:#222;padding:4px 10px}pre{margin:0;padding:12px 14px;line-height:1.3;font-size:14px;background:var(--bg);color:var(--fg)}span{white-space:pre}</style><body>${panels.join("")}</body>`);
+});
+
+test("after the terminal was too small, enlarging it lets blank Enter suggest a question again", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.resize(8);
+	h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 0, "nothing is sent while the source cannot be shown");
+	assert.ok(h.screen().some((line) => line.includes("Terminal too small")), "the user is told why");
+	// The user follows the advice: enlarge the terminal, press Enter again.
+	h.resize(30);
+	h.bounds();
+	h.key("\r");
+	await h.flush();
+	assert.ok(h.screen().some((line) => line.includes("Explain this passage")), "the suggestion appears once the source is visible again");
+	assert.equal(h.requests.length, 0, "still step 1: nothing is sent yet");
+	h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 1, "the second Enter sends it");
+	h.key("\x1b");
+	await opened;
+});
+
+test("after a failed first request, blank Enter offers the suggestion again", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	// The first request fails (a provider error), which leaves an error line in the box.
+	h.behaviours.push(() => (async function* () { throw new Error("provider down"); })());
+	h.key("q"); h.key("\r");
+	await h.flush();
+	assert.ok(h.screen().some((line) => line.includes("Request failed")), "the failure is shown");
+	h.key("\r");
+	await h.flush();
+	assert.ok(h.screen().some((line) => line.includes("Enter to send")), "blank Enter is not dead after an error");
+	h.key("\x1b");
+	h.key("\x1b");
+	await opened;
+});
+
+test("the thinking level list follows the model: switching from main to fast drops xhigh and max", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	// Alt+T opens the tier picker for the current model (main: every tier).
+	h.key("\x1bt");
+	h.bounds();
+	let body = h.screen().slice(h.bounds().row + 1, h.bounds().row + h.bounds().height - 1).join("\n");
+	assert.ok(body.includes("provider default"), "the provider default is offered");
+	assert.ok(body.includes("xhigh") && body.includes("max"), "main supports the extended tiers");
+	h.key("\x1b"); // cancel
+	// Switch the model to fast, which lacks xhigh/max, then open the picker again.
+	h.key("\x1bm"); h.bounds(); h.key("\x1b[B"); h.key("\r"); await h.flush();
+	h.key("\x1bt");
+	h.bounds();
+	body = h.screen().slice(h.bounds().row + 1, h.bounds().row + h.bounds().height - 1).join("\n");
+	assert.ok(!body.includes("xhigh") && !body.includes("max"), "fast offers neither xhigh nor max");
+	assert.ok(body.includes("high"), "the tiers it does support are still there");
+	h.key("\x1b");
+	h.key("\x1b");
+	await opened;
+});
+
+test("a saved xhigh survives switching to a model without it: the request is clamped, not failed", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	// Pick xhigh on main.
+	h.key("\x1bt"); h.bounds();
+	h.key("xh"); h.key("\r"); // filter the list down to xhigh, then confirm
+	await h.flush();
+	assert.ok(h.notices.some((n) => n.includes("thinking level → xhigh")), JSON.stringify(h.notices));
+	// Switch to fast (no xhigh) and ask: the request must go out with a tier fast supports.
+	h.key("\x1bm"); h.bounds(); h.key("\x1b[B"); h.key("\r"); await h.flush();
+	h.key("q"); h.key("\r");
+	await h.flush();
+	assert.equal(h.requests.length, 1, "the request is sent");
+	const streamOptions = h.requests[0].streamOptions;
+	assert.equal(streamOptions?.reasoning, "high", "xhigh was clamped to the nearest supported tier");
+	h.key("\x1b");
+	await opened;
+});
+
+test("Shift+Tab cycles the thinking level like pi, wrapping through the provider default", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	// main offers: default, off, minimal, low, medium, high, xhigh, max. Start (unset) counts as default.
+	// Nine presses walk the whole list and wrap back to the start.
+	const seen: string[] = [];
+	for (let press = 0; press < 9; press++) {
+		h.key("\x1b[Z");
+		await h.flush();
+	}
+	for (const n of h.notices) { const m = /thinking level → (\w+)/.exec(n); if (m) seen.push(m[1]); }
+	assert.deepEqual(seen, ["off", "minimal", "low", "medium", "high", "xhigh", "max", "default", "off"], "one full lap in pi's order, then wrapping");
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("demo/main · off")), "the title shows the active tier");
+	h.key("\x1b");
+	await opened;
+});
+
+test("the title shows no tier for the provider default, and Alt+T can select it directly", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\x1b[Z"); h.key("\x1b[Z"); // default → off → minimal
+	await h.flush();
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("demo/main · minimal")));
+	h.key("\x1bt"); h.bounds();
+	h.key("prov"); h.key("\r"); // pick "provider default"
+	await h.flush();
+	h.bounds();
+	assert.ok(!h.screen().some((line) => /demo\/main · /.test(line)), "no tier is shown for the provider default");
+	assert.ok(h.settings().thinkingLevel === "default", "the choice is persisted");
+	h.key("\x1b");
+	await opened;
+});
+
+test("Shift+Tab on a model without reasoning says so instead of cycling", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	// Put the no-reasoning model in scope and switch to it.
+	h.behaviours.length = 0;
+	h.key("\x1bm"); h.bounds(); h.key("demo/out"); h.key("\r"); await h.flush();
+	h.key("\x1b[Z");
+	await h.flush();
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("does not support thinking")), "the user is told why nothing happened");
+	assert.ok(!h.notices.some((n) => n.includes("thinking level")), "nothing was changed or saved");
+	h.key("\x1b");
+	await opened;
+});
