@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Ask about selected text in a floating Pi side chat without adding turns to the main session.",
   "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/Eliclx/pi-ask-selection.git" },
   "author": "Eliclx",
   "keywords": ["pi-package", "pi", "extension", "tui"],
   "type": "module",
