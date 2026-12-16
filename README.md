@@ -6,7 +6,15 @@ Select an answer in the Pi terminal, press **Alt+A**, and ask about it in a sepa
 
 ## Try the candidate
 
-From the checkout, run `pi -e ./src/index.ts` to try it for one Pi process. To test package discovery in a separate agent directory (without loading any existing global extensions):
+Install straight from GitHub — no npm needed:
+
+```sh
+pi install git:github.com/Eliclx/pi-ask-selection
+```
+
+Pi clones the repository and loads the extension in new sessions, or after `/reload`. Once the package is on npm, `pi install npm:pi-ask-selection` will work as well.
+
+To try it from a checkout instead, run `pi -e ./src/index.ts` for one Pi process. To test package discovery in a separate agent directory (without loading any existing global extensions):
 
 ```sh
 mkdir -p /tmp/pi-ask-selection-review
@@ -14,7 +22,7 @@ PI_CODING_AGENT_DIR=/tmp/pi-ask-selection-review pi install "$PWD"
 PI_CODING_AGENT_DIR=/tmp/pi-ask-selection-review pi
 ```
 
-Sign in using `/login` in the separate agent directory if you want to make real model calls. Once this package is published, the install command will be `pi install npm:pi-ask-selection`.
+Sign in using `/login` in the separate agent directory if you want to make real model calls.
 
 ## Use
 
