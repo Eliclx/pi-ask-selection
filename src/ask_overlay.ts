@@ -1,15 +1,20 @@
 /**
- * 划词提问的浮层：选中片段预览 + 可滚动的多轮问答区 + 输入框 + 模型切换列表。
- * 只负责渲染和按键；模型请求、配置写入由 index.ts 注入（回调）。
+ * The ask overlay: subject preview + scrollable Q&A area + input box + model list.
+ * It only renders and handles keys; the model request and the config write are injected by index.ts.
  *
- * 为什么自己做滚动而不用 pi 的 ScrollView：pi 的浮层是 component.render(width) 直接贴屏，
- * 不经过布局引擎，ScrollView 的视口裁剪 / 滚动条 / 滚轮路由在浮层里都不会生效。
+ * Why it scrolls by itself instead of using pi's ScrollView: a pi overlay is painted straight from
+ * component.render(width) without the layout engine, so ScrollView's viewport clipping, scrollbar and
+ * wheel routing never take effect inside an overlay.
  */
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, getSelectListTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, Focusable, SelectItem, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Input, Markdown, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { textOf, type Exchange } from "./context_builder.ts";
+import { SUBJECT_LABELS, textOf, type Exchange, type Subject } from "./context_builder.ts";
+import { pastedSubject } from "./subject.ts";
+import { codeBlocks, joinCode } from "./markdown_blocks.ts";
+import { estimateTokens, formatTokens, tokenSuffix } from "./token_estimate.ts";
+import { errorHint, type ErrorHints } from "./error_hints.ts";
 import { readPastedSelection } from "./selection.ts";
 import { displayQuestion, extractImagePaths } from "./question_images.ts";
 import { formatModelRef, parseModelSpec, type ModelRef } from "./config.ts";
@@ -33,9 +38,10 @@ import {
 export interface AskOverlayDeps {
 	tui: TUI;
 	theme: Theme;
-	/** The selected passage; an empty string when none was detected. */
-	selection: string;
-	hasBackground: boolean;
+	/** What Tab cycles through, in order; the first one is the subject until the user chooses another. */
+	subjects: readonly Subject[];
+	/** Rough token count of the conversation background sent with every question; 0 when there is none. */
+	backgroundTokens: number;
 	/** Top-left corner after a title-bar drag; pi clamps the actual position. */
 	onMove: (row: number, col: number) => void;
 	/** The model currently answering; shown in the title bar. */
@@ -69,7 +75,8 @@ export interface AskOverlayDeps {
 	/** The user hid the overlay. */
 	onMinimize: () => void;
 	/** Start one explanation request. `onText` receives the full text so far; `onActivity` reports each tool call as a short line; resolves the model's raw message (the partial one, marked aborted, when cancelled). */
-	ask: (selection: string, question: string, signal: AbortSignal, onText: (text: string) => void, onActivity: (line: string) => void) => Promise<AssistantMessage>;
+	/** `subject` is null for a question with images only: the implicit default subject is not sent with an image the user chose to attach. Resolves the answer and the images that went out with the question. */
+	ask: (subject: Subject | null, question: string, signal: AbortSignal, onText: (text: string) => void, onActivity: (line: string) => void) => Promise<{ answer: AssistantMessage; images: readonly ImageContent[] }>;
 	/** The user chose what to carry back into the main editor. */
 	onInsert: (text: string) => void;
 	onClose: () => void;
@@ -79,19 +86,19 @@ type Phase = "idle" | "streaming";
 const QUICK_QUESTION = "Explain this passage in plain language, with a short example if that helps. Reply in the language of the passage.";
 
 /**
- * 打开模型列表的键。不用 Ctrl+M：终端遗留编码里 Ctrl+M 就是回车，按下去会把半截问题发出去。
- * Alt+M 没有歧义，而且和触发键 Alt+A 是一家人。
+ * The model list key. Not Ctrl+M: in legacy terminal encoding Ctrl+M *is* Enter, which would send
+ * a half-typed question. Alt+M is unambiguous.
  */
 const MODEL_PICKER_KEY = "alt+m";
-const MODEL_PICKER_LABEL = "Alt+M";
-const THINKING_PICKER_LABEL = "Alt+T";
+const MODEL_PICKER_LABEL = keyLabel(MODEL_PICKER_KEY);
 /** Keys the model list handles itself (navigation / confirm); every other key goes to its filter input. */
 const PICKER_LIST_KEYS = ["up", "down", "pageUp", "pageDown", "return", "enter"] as const;
-const TOO_SMALL_ERROR = "Terminal too small to show the source preview; enlarge the window and retry";
-type InsertChoice = "last" | "all" | "with-source";
-const INSERT_CHOICES: readonly InsertChoice[] = ["last", "all", "with-source"];
+// Short enough for the single row a tiny terminal leaves the transcript.
+const TOO_SMALL_ERROR = "Terminal too small: enlarge the window and retry";
+type InsertChoice = "last" | "code" | "all" | "with-source";
 const INSERT_LABELS: Record<InsertChoice, string> = {
 	"last": "last answer only",
+	"code": "the code in the last answer",
 	"all": "the whole exchange",
 	"with-source": "the whole exchange + the source passage",
 };
@@ -113,13 +120,21 @@ export class AskOverlay implements Component, Focusable {
 
 	private readonly deps: AskOverlayDeps;
 	private readonly input = new Input();
-	private selection: string;
+	/** The subjects in cycle order; a paste puts itself in front. */
+	private subjects: Subject[];
+	private subjectIndex = 0;
+	/** Whether the user picked the subject (Tab, or a paste); until then a question with images goes out without the default one. */
+	private subjectChosen = false;
+	/** Opened with a transcript selection: a paste then goes to the question, not the subject. */
+	private readonly openedWithSelection: boolean;
 	private readonly history: Exchange[] = [];
 	private model: ModelRef;
 	private currentQuestion = "";
 	private streaming = "";
 	private phase: Phase = "idle";
 	private errorText = "";
+	/** One line of plain words under an error: what it means here and what fixes it. */
+	private errorHintText = "";
 	private controller: AbortController | null = null;
 	private readonly markdownCache = new Map<string, { width: number; lines: string[] }>();
 	private view: { width: number; rows: number; focused: boolean; lines: string[] } | null = null;
@@ -157,7 +172,13 @@ export class AskOverlay implements Component, Focusable {
 		this.deps = deps;
 		this.model = deps.model;
 		this.thinking = deps.thinking;
-		this.selection = deps.selection;
+		this.subjects = [...deps.subjects];
+		this.openedWithSelection = this.subjects[0]?.kind === "selection";
+	}
+
+	/** The current subject; undefined when there is nothing to ask about (an empty session, nothing pasted). */
+	private get subject(): Subject | undefined {
+		return this.subjects[this.subjectIndex];
 	}
 
 	handleInput(data: string): void {
@@ -173,11 +194,18 @@ export class AskOverlay implements Component, Focusable {
 			this.deps.onMinimize();
 			return;
 		}
-		if (!this.selection) {
+		if (!this.openedWithSelection) {
 			const pasted = readPastedSelection(data);
 			if (pasted) {
-				this.selection = pasted;
+				// The pasted passage becomes the subject and the first thing Tab offers; the transcript subjects stay reachable.
+				if (this.subject?.kind === "pasted") this.subjects[this.subjectIndex] = pastedSubject(pasted);
+				else this.subjects.unshift(pastedSubject(pasted));
+				this.subjectIndex = 0;
+				this.subjectChosen = true;
+				// A suggested question was about the previous subject; it is withdrawn.
+				this.prefilled = false;
 				this.errorText = "";
+				this.errorHintText = "";
 				this.refresh();
 				this.deps.tui.requestRender();
 				return;
@@ -189,6 +217,10 @@ export class AskOverlay implements Component, Focusable {
 		}
 		if (matchesKey(data, "ctrl+e")) {
 			this.handleInsert();
+			return;
+		}
+		if (matchesKey(data, "tab")) {
+			this.cycleSubject();
 			return;
 		}
 		if (matchesKey(data, "return") || matchesKey(data, "enter")) {
@@ -347,6 +379,8 @@ export class AskOverlay implements Component, Focusable {
 		}
 		const question = typed || (this.prefilled ? QUICK_QUESTION : "");
 		if (!question) return;
+		// The default subject goes out with a plain question; with an image the user attached, the image is the subject.
+		const subject = this.subjectChosen || this.imageAttachments() === 0 ? (this.subject ?? null) : null;
 		this.prefilled = false;
 		this.input.setValue("");
 		this.errorText = "";
@@ -365,7 +399,7 @@ export class AskOverlay implements Component, Focusable {
 		const notes: string[] = [];
 		this.pendingNotes = notes;
 		void this.deps
-			.ask(this.selection, question, controller.signal, (text) => {
+			.ask(subject, question, controller.signal, (text) => {
 				this.streaming = text;
 				this.refresh();
 				this.deps.tui.requestRender();
@@ -374,11 +408,11 @@ export class AskOverlay implements Component, Focusable {
 				this.refresh();
 				this.deps.tui.requestRender();
 			})
-			.then((answer) => {
-				this.history.push({ question, answer, notes: notes.length ? notes : undefined });
+			.then(({ answer, images }) => {
+				this.history.push({ question, answer, subject, images: images.length ? images : undefined, notes: notes.length ? notes : undefined });
 			})
 			.catch((error: unknown) => {
-				this.errorText = `Request failed: ${error instanceof Error ? error.message : String(error)}`;
+				this.setError(`Request failed: ${error instanceof Error ? error.message : String(error)}`);
 			})
 			.finally(() => {
 				if (this.controller === controller) this.controller = null;
@@ -409,6 +443,34 @@ export class AskOverlay implements Component, Focusable {
 		this.deps.tui.requestRender();
 	}
 
+	/** Tab: the next subject. A chat already under way keeps its history; the next question carries the new passage itself. */
+	private cycleSubject(): void {
+		if (this.subjects.length < 2) {
+			this.setError(this.subject ? "Only one thing to ask about here" : "Nothing to ask about yet: paste text, or attach an image");
+			return;
+		}
+		this.subjectIndex = (this.subjectIndex + 1) % this.subjects.length;
+		this.subjectChosen = true;
+		// A suggested question was about the previous subject; it is withdrawn.
+		this.prefilled = false;
+		this.errorText = "";
+		this.errorHintText = "";
+		this.refresh();
+		this.deps.tui.requestRender();
+	}
+
+	/** The keys the advice may name, as the user configured them. */
+	private errorHints(): ErrorHints {
+		return { modelKey: MODEL_PICKER_LABEL, thinkingKey: keyLabel(this.deps.thinkingShortcut) };
+	}
+
+	private setError(message: string): void {
+		this.errorText = message;
+		this.errorHintText = errorHint(message, this.errorHints()) ?? "";
+		this.refresh();
+		this.deps.tui.requestRender();
+	}
+
 	/** Alt+T: choose the reasoning tier. The list is derived from the *current* model, so it changes with the model. */
 	private openThinkingPicker(): void {
 		const record = this.deps.lookupModel(this.model);
@@ -429,7 +491,11 @@ export class AskOverlay implements Component, Focusable {
 	private handleInsert(): void {
 		if (this.history.length === 0) return;
 		this.pickerKind = "insert";
-		this.pickerItems = INSERT_CHOICES.map((choice) => ({ value: choice, label: INSERT_LABELS[choice] }));
+		// The code-only choice exists when the last answer has a fenced block.
+		const choices: InsertChoice[] = codeBlocks(textOf(this.history[this.history.length - 1].answer)).length > 0
+			? ["last", "code", "all", "with-source"]
+			: ["last", "all", "with-source"];
+		this.pickerItems = choices.map((choice) => ({ value: choice, label: INSERT_LABELS[choice] }));
 		this.pickerInitial = "last";
 		this.savedInput = this.input.getValue();
 		this.input.setValue("");
@@ -441,10 +507,17 @@ export class AskOverlay implements Component, Focusable {
 
 	private insertIntoEditor(choice: InsertChoice): void {
 		const format = (exchange: Exchange): string => `Q: ${exchange.question}\nA: ${textOf(exchange.answer)}`;
+		const last = this.history[this.history.length - 1];
+		if (choice === "code") {
+			// Just the code: the user is about to tell the main agent what to do with it.
+			this.deps.onInsert(joinCode(codeBlocks(textOf(last.answer))));
+			this.deps.onClose();
+			return;
+		}
 		let body: string;
-		if (choice === "last") body = format(this.history[this.history.length - 1]);
+		if (choice === "last") body = format(last);
 		else if (choice === "all") body = this.history.map(format).join("\n\n");
-		else body = `${this.selection || "(an attached image)"}\n\n${this.history.map(format).join("\n\n")}`;
+		else body = `${this.subjects[0]?.text || "(an attached image)"}\n\n${this.history.map(format).join("\n\n")}`;
 		// "last"/"all" deliberately do not quote the passage; the user chose not to carry it back.
 		const intro = choice === "with-source" ? `About this passage:\n` : `Side notes from the ask-selection overlay (${this.history.length} turn${this.history.length === 1 ? "" : "s"}):\n`;
 		this.deps.onInsert(`${intro}${body}`);
@@ -584,7 +657,7 @@ export class AskOverlay implements Component, Focusable {
 		const textWidth = innerWidth - 1 - SCROLLBAR_COLS;
 		const maxHeight = overlayMaxHeight(rows);
 		const previewBudget = Math.max(0, maxHeight - CHROME_ROWS - 1);
-		const preview = previewBudget > 0 ? this.selectionLines(textWidth, previewBudget) : [];
+		const preview = previewBudget > 0 ? this.subjectLines(textWidth, previewBudget) : [];
 		// The pending suggested question is rendered as a block above the input; reserve its rows so it never squeezes the viewport.
 		const suggestionRows = this.prefilled ? wrapTextWithAnsi(QUICK_QUESTION, Math.max(1, textWidth - 2)).length : 0;
 		const fixedRows = CHROME_ROWS + preview.length + suggestionRows;
@@ -679,20 +752,32 @@ export class AskOverlay implements Component, Focusable {
 		return `${th.fg("dim", "│")} ${text}${pad}${bar}${th.fg("dim", "│")}`;
 	}
 
-	private selectionLines(textWidth: number, rowBudget: number): string[] {
+	/** The lines above the Q&A area: the passage, what it is and how to change that, what gets sent, what the model may read. */
+	private subjectLines(textWidth: number, rowBudget: number): string[] {
 		const th = this.deps.theme;
-		if (!this.selection) {
+		const subject = this.subject;
+		if (!subject) {
 			if (this.imageAttachments() > 0) return [th.fg("accent", `[image attached]`), th.fg("dim", "sent: image + this chat only")];
 			return [th.fg("warning", `Nothing selected: paste the text, or press ${keyLabel(this.deps.imagePasteShortcut)} for an image`)];
 		}
 		// Kept short on purpose: this line is what the user reads before pressing Enter, so it must survive a 40-column box.
-		const scope = th.fg("dim", this.deps.hasBackground ? "sent: selection + chat background" : "sent: passage + this chat only");
+		const tokens = tokenSuffix(estimateTokens(subject.text) + (subject.kind === "pasted" ? 0 : this.deps.backgroundTokens));
+		const scope = th.fg("dim", subject.kind === "selection"
+			? `sent: selection + chat background${tokens}`
+			: subject.kind === "pasted" ? `sent: passage + this chat only${tokens}`
+				: `sent: ${SUBJECT_LABELS[subject.kind]} + chat background${tokens}`);
 		// Say so when the model can read files: it changes what this question may touch.
 		const toolsLine = this.deps.toolsEnabled && rowBudget >= 3 ? [th.fg("dim", "file tools on: read · list_dir · grep")] : [];
+		// Tab is only worth a line when there is something to cycle to; the line names what comes next.
+		const next = this.subjects.length > 1 ? this.subjects[(this.subjectIndex + 1) % this.subjects.length] : undefined;
+		const subjectLine = next && rowBudget >= 4
+			? [th.fg("dim", truncateToWidth(`subject: ${SUBJECT_LABELS[subject.kind]}${subject.toolName ? ` (${subject.toolName})` : ""} · Tab: ${SUBJECT_LABELS[next.kind]}${next.toolName ? ` (${next.toolName})` : ""}`, textWidth))]
+			: [];
 		// The scope line survives at any size: it is what the user judges "press Enter?" by.
 		if (rowBudget === 1) return [scope];
-		const wrapped = this.selection.split("\n").flatMap((line) => wrapTextWithAnsi(line, Math.max(1, textWidth - 4)));
-		const shown = wrapped.slice(0, Math.max(1, Math.min(SELECTION_PREVIEW_LINES, rowBudget - 1 - toolsLine.length)));
+		const wrapped = subject.text.split("\n").flatMap((line) => wrapTextWithAnsi(line, Math.max(1, textWidth - 4)));
+		const room = rowBudget - 1 - toolsLine.length - subjectLine.length;
+		const shown = wrapped.slice(0, Math.max(1, Math.min(SELECTION_PREVIEW_LINES, room)));
 		const preview = shown.map((line, index) => {
 			const prefix = index === 0 ? "「" : " ";
 			if (index < shown.length - 1) return th.fg("muted", `${prefix}${line}`);
@@ -700,7 +785,7 @@ export class AskOverlay implements Component, Focusable {
 			const available = Math.max(0, textWidth - visibleWidth(prefix + suffix));
 			return th.fg("muted", `${prefix}${truncateToWidth(line, available, "")}${suffix}`);
 		});
-		return [...preview, th.fg("dim", scope), ...toolsLine];
+		return [...preview, ...subjectLine, scope, ...toolsLine];
 	}
 
 	private elapsedSuffix(): string {
@@ -716,8 +801,18 @@ export class AskOverlay implements Component, Focusable {
 		for (const exchange of this.history) {
 			lines.push(...wrapTextWithAnsi(`You: ${displayQuestion(exchange.question, this.deps.cwd)}`, textWidth).map((line) => th.fg("accent", line)));
 			lines.push(...(exchange.notes ?? []).map((note) => th.fg("dim", `  ⤷ ${note}`)));
-			lines.push(...this.markdownLines(textOf(exchange.answer), textWidth - 2));
+			const answerText = textOf(exchange.answer);
+			if (exchange.answer.stopReason === "error") {
+				// The provider's own words, then one line of plain advice.
+				lines.push(...wrapTextWithAnsi(answerText, textWidth - 2).map((line) => th.fg("error", line)));
+				const advice = errorHint(answerText, this.errorHints());
+				if (advice) lines.push(...wrapTextWithAnsi(advice, textWidth - 2).map((line) => th.fg("warning", line)));
+			} else {
+				lines.push(...this.markdownLines(answerText, textWidth - 2));
+			}
 			if (exchange.answer.stopReason === "aborted") lines.push(th.fg("dim", "(cancelled)"));
+			const usage = usageLine(exchange.answer);
+			if (usage) lines.push(th.fg("dim", usage));
 			lines.push("");
 		}
 		if (this.phase === "streaming") {
@@ -726,7 +821,10 @@ export class AskOverlay implements Component, Focusable {
 			if (this.streaming) lines.push(...this.markdownLines(this.streaming, textWidth - 2));
 			lines.push(th.fg("accent", `thinking${this.elapsedSuffix()} · Esc cancels ▌`));
 		}
-		if (this.errorText) lines.push(th.fg("error", this.errorText));
+		if (this.errorText) {
+			lines.push(...wrapTextWithAnsi(this.errorText, textWidth).map((line) => th.fg("error", line)));
+			if (this.errorHintText) lines.push(...wrapTextWithAnsi(this.errorHintText, textWidth).map((line) => th.fg("warning", line)));
+		}
 		return lines;
 	}
 
@@ -751,7 +849,7 @@ export class AskOverlay implements Component, Focusable {
 
 	/** A source is a selected or pasted passage, or an image attached to the question. */
 	private hasSource(): boolean {
-		return Boolean(this.selection) || this.imageAttachments() > 0;
+		return Boolean(this.subject) || this.imageAttachments() > 0;
 	}
 
 	/** The "hide" label at the right end of the title bar, when there is room for it. */
@@ -759,4 +857,13 @@ export class AskOverlay implements Component, Focusable {
 		if (this.lastWidth - 2 < 40) return undefined;
 		return ` ${keyLabel(this.deps.minimizeShortcut)} hide `;
 	}
+}
+
+/** What the provider counted for an answer, when it reports it: "~1.2k in · (cached) · ~340 out". */
+function usageLine(answer: AssistantMessage): string | undefined {
+	const usage = answer.usage;
+	if (!usage || typeof usage.input !== "number" || typeof usage.output !== "number") return undefined;
+	const cached = usage.cacheRead ?? 0;
+	if (usage.input <= 0 && usage.output <= 0) return undefined;
+	return `${formatTokens(usage.input)} in${cached > 0 ? ` (${formatTokens(cached)} of it cached)` : ""} · ${formatTokens(usage.output)} out`;
 }

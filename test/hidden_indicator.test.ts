@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { HiddenIndicator, hiddenIndicatorParts, hiddenIndicatorText, type HiddenIndicatorState } from "../src/hidden_indicator.ts";
+import { HiddenIndicator, answerPreview, hiddenIndicatorParts, hiddenIndicatorText, type HiddenIndicatorState } from "../src/hidden_indicator.ts";
 
 /** A complete pi-tui mouse event; only type and button matter to the indicator. */
 const mouse = (type: TuiMouseEvent["type"], button: TuiMouseEvent["button"]): TuiMouseEvent => ({
 	type, button, x: 2, y: 0, screenX: 2, screenY: 0, width: 70, height: 1, shift: false, alt: false, ctrl: false,
 });
 
-const base: HiddenIndicatorState = { busy: false, turns: 0, fresh: false, activity: undefined, restoreKey: "Alt+H" };
+const base: HiddenIndicatorState = { busy: false, turns: 0, fresh: false, failed: false, preview: undefined, activity: undefined, restoreKey: "Alt+H" };
 
 test("hidden indicator: the status phrase follows the hidden chat", () => {
 	const line = (patch: Partial<HiddenIndicatorState>) => hiddenIndicatorText({ ...base, ...patch }, 120);
@@ -60,4 +60,44 @@ test("hidden indicator: the component pads to the width, colours the title, and 
 	assert.equal(restored, 0);
 	assert.deepEqual(component.handleMouse(mouse("click", "left")), { handled: true });
 	assert.equal(restored, 1);
+});
+
+test("hidden indicator: a new answer shows its first line, cut to the room, then dropped — the key never", () => {
+	const state: HiddenIndicatorState = { ...base, fresh: true, preview: "The bug is in utils.ts:42; the retry never clears the flag." };
+	const full = hiddenIndicatorParts(state, 140).join(" · ");
+	assert.equal(full, "🙈 ask hidden · ✔ new answer: The bug is in utils.ts:42; the retry never clears the flag. · Alt+H restores · click to restore");
+	// Exactly the width of the line without the click hint.
+	const withoutClick = hiddenIndicatorParts(state, visibleWidth(full.replace(" · click to restore", "")));
+	assert.equal(withoutClick.length, 3);
+	assert.ok(withoutClick[1].startsWith("✔ new answer: The bug is in utils.ts:42;"), withoutClick[1]);
+	// Narrower: the preview is cut to what is left, never the status or the key.
+	const target = visibleWidth("🙈 ask hidden · ✔ new answer: The bug is in utils.ts:42;… · Alt+H restores");
+	const narrow = hiddenIndicatorParts(state, target);
+	assert.equal(narrow.length, 3);
+	assert.ok(narrow[1].startsWith("✔ new answer: The bug is in utils.ts:4"), narrow[1]);
+	assert.ok(narrow[1].endsWith("..."), narrow[1]);
+	assert.equal(visibleWidth(narrow.join(" · ")), target, "the cut preview fills the row exactly");
+	assert.ok(!narrow[1].includes("\x1b"), "plain text for the parts; the component colours them");
+	// Too narrow for even a few words of preview: the status alone, with the click hint back if it fits.
+	const tight = hiddenIndicatorParts(state, visibleWidth("🙈 ask hidden · ✔ new answer · Alt+H restores"));
+	assert.deepEqual(tight, ["🙈 ask hidden", "✔ new answer", "Alt+H restores"]);
+	// A failed request is not announced as an answer.
+	const failed = hiddenIndicatorParts({ ...state, failed: true }, 140).join(" · ");
+	assert.ok(failed.includes("⚠ request failed"), failed);
+	assert.ok(!failed.includes("The bug"), failed);
+	// Only while fresh: a hidden chat with old answers shows the count, no preview.
+	const old = hiddenIndicatorParts({ ...state, fresh: false, turns: 1 }, 140).join(" · ");
+	assert.ok(old.includes("1 answer") && !old.includes("The bug"), old);
+});
+
+test("answerPreview: the first line without Markdown markers, whitespace collapsed, cut to 80 characters", () => {
+	assert.equal(answerPreview("## Fix\n\nThe **bug** is in `utils.ts:42`.\nMore."), "Fix");
+	assert.equal(answerPreview("\n\n```ts\nconst a = 1;\n```\nSee [the docs](https://x.y)."), "const a = 1;", "a fence is not a line of the answer");
+	assert.equal(answerPreview("Done.\n"), "Done.");
+	assert.equal(answerPreview("   "), undefined);
+	assert.equal(answerPreview(""), undefined);
+	assert.equal(answerPreview("```"), undefined);
+	const long = answerPreview("x".repeat(100));
+	assert.equal(long?.length, 80);
+	assert.ok(long?.endsWith("…"));
 });

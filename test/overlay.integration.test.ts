@@ -37,7 +37,7 @@ const keybindingsModule = (async () => {
 /** Drives the real Pi fullscreen renderer with a scripted model. */
 type DemoModel = { provider: string; id: string; reasoning: boolean; thinkingLevelMap?: Record<string, string | null> };
 
-function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTheme?: Theme; base?: Component; config?: object } = {}) {
+function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTheme?: Theme; base?: Component; config?: object; branch?: unknown[] } = {}) {
 	const { KeybindingsManager } = keybindingsSync;
 	const directory = mkdtempSync(join(tmpdir(), "ask-selection-integration-"));
 	process.env.PI_CODING_AGENT_DIR = directory;
@@ -70,8 +70,9 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 		cwd: directory,
 		model: mainModel,
 		scopedModels: options.scopedModels ?? [],
+		// The default branch: one assistant message that contains the selection. Tests with a richer transcript pass `branch`.
 		sessionManager: {
-			getBranch: () => [{ type: "message", message: { role: "assistant", content: `${selectedText} — main-chat background` } }],
+			getBranch: () => options.branch ?? [{ type: "message", message: { role: "assistant", content: `${selectedText} — main-chat background` } }],
 		},
 		modelRegistry: {
 			find: (_: string, id: string) => [mainModel, fastModel, secretModel].find((model) => model.id === id),
@@ -109,9 +110,14 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 			}),
 		},
 	};
-	register({ registerShortcut: (key: string, settings: { handler: (ctx: unknown) => unknown }) => { shortcuts.set(key, settings.handler); }, registerCommand: (_name, command) => {
-		open = async () => { await command.handler("", context as never); };
-	} } as Pick<ExtensionAPI, "registerShortcut" | "registerCommand"> as ExtensionAPI);
+	const events = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+	register({
+		registerShortcut: (key: string, settings: { handler: (ctx: unknown) => unknown }) => { shortcuts.set(key, settings.handler); },
+		registerCommand: (_name, command) => {
+			open = async () => { await command.handler("", context as never); };
+		},
+		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => { events.set(event, handler); return noop; },
+	} as Pick<ExtensionAPI, "registerShortcut" | "registerCommand" | "on"> as ExtensionAPI);
 	if (options.realTheme === undefined) initTheme("dark");
 	if (options.base) tui.addChild(options.base);
 	tui.start();
@@ -145,6 +151,8 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 		openCount: () => openCount,
 		/** What the main editor does when an extension shortcut fires: call the registered handler. */
 		shortcut: (key: string) => shortcuts.get(key)?.(context),
+		/** What pi does when a lifecycle event fires: call the handler with the context. */
+		emit: (event: string) => events.get(event)?.({}, context),
 		shortcutKeys: () => [...shortcuts.keys()],
 		widget: (key: string): string[] | undefined => { const w = widgets.get(key); if (!w) return undefined; return w.component ? w.component.render(tui.terminal.columns) : w.lines; },
 		widgetPlacement: (key: string) => widgets.get(key)?.placement,
@@ -187,8 +195,9 @@ test("Pi fullscreen overlay: source isolation, quick explanation, growth, drag a
 		h.select(selectedText);
 		const first = h.open();
 		const initial = h.bounds();
-		// The declared rectangle is exactly the box: the overlay is not over-declared.
-		assert.ok(initial.height <= 6, `empty box is ${initial.height} rows`);
+		// The declared rectangle is exactly the box: the overlay is not over-declared. (title, passage,
+		// subject line, scope, tools, input, bottom)
+		assert.ok(initial.height <= 7, `empty box is ${initial.height} rows`);
 		assert.equal(initial.width, overlayWidth(h.tui.terminal.columns), "rectangle width = box width");
 		assert.ok(h.screen().some((line) => line.includes("Enter to explain")));
 		h.mouse(0, initial.col + 7, initial.row);
@@ -770,7 +779,8 @@ test("images: a question that names an image file sends it as an image block nex
 });
 
 test("images: with nothing selected, an image in the question is a valid source", async () => {
-	const h = create();
+	// An empty session: with a last answer to ask about, that would be the default subject instead.
+	const h = create({ branch: [] });
 	h.write("shot.png", PNG);
 	h.select(undefined);
 	const opened = h.open();
@@ -919,4 +929,187 @@ test("hidden: Alt+H with nothing hidden explains itself instead of doing nothing
 	await h.shortcut("alt+h");
 	assert.ok(h.notices.some((notice) => notice.includes("nothing is hidden") && notice.includes("Alt+Q")), JSON.stringify(h.notices));
 	assert.equal(h.openCount(), 0, "it is not an opener");
+});
+
+// ---------- subjects, code-only insert, tokens, error advice, reminder preview, first-run hint ----------
+
+/** A session with something to ask about on every level: a question, an answer, a failed tool run. */
+const richBranch = [
+	{ type: "message", message: { role: "user", content: [{ type: "text", text: "why did the build fail?" }] } },
+	{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "The fix is to retry after refreshing the token." }] } },
+	{ type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "$ npm test\nFAIL test/a.ts" }], isError: true } },
+];
+const userTexts = (request: Request) => request.messages.filter((message) => message.role === "user").map((message) => (message.content as Array<{ text?: string }>).map((part) => part.text ?? "").join(""));
+const errored = (text: string) => async function* () {
+	yield { type: "error", reason: "error", error: { role: "assistant", content: [{ type: "text", text }], stopReason: "error" } };
+};
+
+test("subjects: nothing selected, the last answer is the subject; Tab moves to the last tool output and the next question carries it", async () => {
+	const h = create({ branch: richBranch });
+	h.behaviours.push(shortAnswer("first"));
+	const opened = h.open();
+	h.bounds();
+	let screen = h.screen().join("\n");
+	assert.match(screen, /「The fix is to retry after refresh/, "the default subject is previewed");
+	assert.match(screen, /subject: last answer · Tab: last tool result \(bash\)/, "the line says what it is and what Tab gives next");
+	assert.match(screen, /sent: last answer \+ chat background \(~\d+ tokens\)/, "the request's size is estimated before Enter");
+	// Two Enters: suggest, then send — about the last answer.
+	h.key("\r"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	await h.waitFor(() => h.screen().some((line) => line.includes("first")));
+	const firstText = userTexts(h.requests[0].request)[0];
+	assert.match(firstText, /<selection source="last answer">/);
+	assert.doesNotMatch(firstText, /\[assistant · the selected passage is from this message\]/, "the subject's own message is not repeated in the background");
+	h.key("\t");
+	await h.flush();
+	screen = h.screen().join("\n");
+	assert.match(screen, /「\$ npm test/, "the preview follows the subject");
+	assert.match(screen, /subject: last tool result \(bash\) · Tab: last answer/, "Tab wraps around");
+	h.behaviours.push(shortAnswer("second"));
+	h.key("what went wrong?"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 2);
+	await h.flush();
+	const [firstRequest, secondRequest] = h.requests.map((entry) => entry.request);
+	assert.equal(userTexts(secondRequest)[0], userTexts(firstRequest)[0], "the first message is byte-identical: the prefix cache still hits");
+	assert.equal(secondRequest.systemPrompt, firstRequest.systemPrompt, "so is the system prompt");
+	assert.match(userTexts(secondRequest).at(-1) ?? "", /<selection source="last tool result: bash">\n\$ npm test\nFAIL test\/a\.ts\n<\/selection>\n\nwhat went wrong\?$/, "the question about something else carries that passage itself, then the plain question");
+	// Tab once more is a dead end worth saying, not silence: here it wraps, so the subject line is still there.
+	h.key("\x1b");
+	await opened;
+});
+
+test("subjects: a selection is the subject, its whole message one Tab away; a pasted passage leads Tab back to the transcript", async () => {
+	const h = create({ branch: richBranch });
+	h.select("refreshing the token");
+	const opened = h.open();
+	h.bounds();
+	assert.match(h.screen().join("\n"), /subject: selection · Tab: whole message/, "the whole message is offered because the selection is part of it");
+	h.key("\x1b");
+	await opened;
+
+	const p = create({ branch: richBranch });
+	const pasted = p.open();
+	p.bounds();
+	p.key("\x1b[200~pasted from a browser\nsecond line\x1b[201~");
+	await p.flush();
+	assert.match(p.screen().join("\n"), /「pasted from a browser/, "the pasted passage replaces the default subject");
+	assert.match(p.screen().join("\n"), /subject: pasted text · Tab: last answer/, "the transcript subjects stay reachable");
+	assert.match(p.screen().join("\n"), /sent: passage \+ this chat only \(~\d+ tokens\)/, "no background for pasted text");
+	p.key("\t");
+	await p.flush();
+	assert.match(p.screen().join("\n"), /subject: last answer · Tab: last tool result/, "Tab moves on from the pasted text");
+	p.key("\x1b");
+	await pasted;
+});
+
+test("subjects: an image attached without choosing a subject is asked about on its own", async () => {
+	const h = create({ branch: richBranch });
+	h.write("shot.png", PNG);
+	const opened = h.open();
+	h.bounds();
+	assert.match(h.screen().join("\n"), /subject: last answer/, "the default is there to be seen");
+	h.key("shot.png"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	const first = userTexts(h.requests[0].request)[0];
+	assert.doesNotMatch(first, /<selection/, "the last answer is not silently attached to a question about a screenshot");
+	assert.match(first, /\[No text selection: the user attached 1 image/);
+	assert.match(String(h.requests[0].request.systemPrompt), /pasted a passage/);
+	h.key("\x1b");
+	await opened;
+});
+
+test("insert: when the last answer has a fenced block, Ctrl+E offers just the code and inserts it without prose", async () => {
+	const h = create();
+	h.behaviours.push(shortAnswer("Here you go:\n```ts\nconst a = 1;\nconst b = 2;\n```\nThat is all."));
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\r"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	await h.waitFor(() => h.screen().some((line) => line.includes("const a = 1")));
+	h.key("\x05");
+	h.bounds();
+	const body = h.screen().slice(h.bounds().row + 1);
+	assert.ok(body.some((line) => line.includes("the code in the last answer")), "the choice exists");
+	h.key("\x1b[B"); h.key("\r");
+	await opened;
+	assert.deepEqual(h.pasted, ["const a = 1;\nconst b = 2;"], "just the code, no intro, no prose");
+	// Without a fenced block the choice is not offered.
+	const plain = create();
+	plain.behaviours.push(shortAnswer("No code in this one."));
+	plain.select(selectedText);
+	const second = plain.open();
+	plain.key("\r"); plain.key("\r");
+	await plain.waitFor(() => plain.requests.length === 1);
+	await plain.flush();
+	plain.key("\x05");
+	plain.bounds();
+	assert.ok(!plain.screen().some((line) => line.includes("the code in the last answer")));
+	plain.key("\x1b"); // closes the menu
+	plain.key("\x1b"); // closes the overlay
+	await second;
+});
+
+test("errors: a provider error keeps its own words and gains one line of advice", async () => {
+	const h = create();
+	h.behaviours.push(errored("400 image_url: this model does not support image input"));
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\r"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	// Both lines wrap in a 50-column box: read the text without the frame and match across the wrap.
+	const flat = () => h.screen().join(" ").replace(/[│┃]/g, " ");
+	await h.waitFor(() => /does not support image\s+input/.test(flat()));
+	assert.match(flat(), /This model may not accept images\.\s+Alt\+M/, "the advice names the key that fixes it");
+	h.key("\x1b");
+	await opened;
+});
+
+test("usage: the provider's token counts show under the answer when it reports them", async () => {
+	const h = create();
+	h.behaviours.push(() => (async function* () {
+		yield { type: "done", message: { role: "assistant", content: [{ type: "text", text: "Done." }], usage: { input: 1234, output: 340, cacheRead: 1000, cacheWrite: 0 }, stopReason: "stop" } };
+	})());
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\r"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	await h.waitFor(() => h.screen().some((line) => line.includes("Done.")));
+	assert.ok(h.screen().some((line) => line.includes("~1.2k in (~1k of it cached) · ~340 out")), h.screen().join("\n"));
+	h.key("\x1b");
+	await opened;
+});
+
+test("reminder: while hidden, the line shows the first line of the new answer; a failed request says so", async () => {
+	const h = create();
+	h.behaviours.push(streamThenHang);
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\r"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	h.key("\x1bh"); // hide while the answer streams
+	await h.flush();
+	h.requests[0].signal?.dispatchEvent(new Event("abort"));
+	await h.waitFor(() => (h.widget("ask-selection-hidden")?.join("") ?? "").includes("new answer"));
+	assert.match(h.widget("ask-selection-hidden")?.join("") ?? "", /✔ new answer: Partial answer/, "a glance without restoring");
+	// The next request fails while hidden: it waits for the cancel and then reports an error, so the
+	// overlay is hidden when the answer lands.
+	h.behaviours.push(() => async function* (signal?: AbortSignal) {
+		await new Promise<void>((resolve) => { if (!signal || signal.aborted) resolve(); else signal.addEventListener("abort", () => resolve(), { once: true }); });
+		yield { type: "error", reason: "error", error: { role: "assistant", content: [{ type: "text", text: "503 service unavailable" }], stopReason: "error" } };
+	}());
+	await h.shortcut("alt+h");
+	await h.flush();
+	h.key("again"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 2);
+	h.key("\x1bh");
+	await h.flush();
+	h.requests[1].signal?.dispatchEvent(new Event("abort"));
+	await h.waitFor(() => (h.widget("ask-selection-hidden")?.join("") ?? "").includes("request failed"));
+	const line = h.widget("ask-selection-hidden")?.join("") ?? "";
+	assert.match(line, /⚠ request failed/);
+	assert.doesNotMatch(line, /Partial answer/);
+	await h.shortcut("alt+h");
+	await h.flush();
+	h.key("\x1b");
+	await opened;
 });

@@ -22,6 +22,10 @@ export interface HiddenIndicatorState {
 	turns: number;
 	/** An answer arrived after the overlay was hidden. */
 	fresh: boolean;
+	/** The first line of the newest answer, for a glance without restoring; see `answerPreview`. */
+	preview: string | undefined;
+	/** The newest answer was an error. */
+	failed: boolean;
 	/** What the model is doing at this moment ("read src/a.ts"), when anything. */
 	activity: string | undefined;
 	/** Label of the key that brings the overlay back, e.g. "Alt+H". */
@@ -34,28 +38,63 @@ export type IndicatorStyle = (part: "accent" | "muted", text: string) => string;
 const ICON = "🙈";
 const TITLE = "ask hidden";
 const SEPARATOR = " · ";
+/** Below this many columns a cut preview would say nothing; the status alone is clearer. */
+const MIN_PREVIEW_COLS = 12;
+/** The preview never runs past this many characters; the line cuts it further as needed. */
+const PREVIEW_CHARS = 80;
 
-/** One phrase for the state of the hidden chat; empty when there is nothing worth saying. */
+/**
+ * The first line of an answer, as something to glance at: Markdown markers dropped, whitespace
+ * collapsed, cut to `PREVIEW_CHARS` characters. Empty for an answer without text.
+ */
+export function answerPreview(answer: string): string | undefined {
+	for (const raw of answer.split("\n")) {
+		const line = raw
+			.replace(/```\w*|[*_`#>|~]+/g, "")
+			.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+			.replace(/\s+/g, " ")
+			.trim();
+		if (!line) continue;
+		return line.length > PREVIEW_CHARS ? `${line.slice(0, PREVIEW_CHARS - 1)}…` : line;
+	}
+	return undefined;
+}
+
+/** One phrase for the state of the hidden chat: "nothing asked yet" when there is nothing worth saying. */
 function statusText(state: HiddenIndicatorState): string {
 	if (state.busy) return state.activity ? `answering… (${state.activity})` : "answering…";
-	if (state.fresh) return "✔ new answer";
+	if (state.fresh) return state.failed ? "⚠ request failed" : "✔ new answer";
 	if (state.turns > 0) return `${state.turns} answer${state.turns === 1 ? "" : "s"}`;
 	return "nothing asked yet";
 }
 
 /**
- * The phrases of the line in display order, each fitting `width` on its own.
+ * The phrases of the line in display order, together fitting `width`.
  *
- * The title and the key hint are always there; the live status and the click hint are dropped in
- * that order when the terminal is too narrow for the whole line.
+ * The title and the key hint are always there. The rest goes in this order when the terminal is
+ * narrow: the click hint, then the answer preview is cut to what fits, then it is dropped, then the
+ * status itself. A status that says nothing ("nothing asked yet") is dropped before the click hint.
  */
 export function hiddenIndicatorParts(state: HiddenIndicatorState, width: number): string[] {
-	const essential = [`${ICON} ${TITLE}`, `${state.restoreKey} restores`];
-	const optional = [statusText(state), "click to restore"];
+	const title = `${ICON} ${TITLE}`;
+	const key = `${state.restoreKey} restores`;
+	const status = statusText(state);
+	const preview = state.fresh && !state.failed && state.preview ? `: ${state.preview}` : "";
 	const join = (parts: string[]) => parts.join(SEPARATOR);
-	if (visibleWidth(join([essential[0], optional[0], essential[1], optional[1]])) <= width) return [essential[0], optional[0], essential[1], optional[1]];
-	if (visibleWidth(join([essential[0], optional[0], essential[1]])) <= width) return [essential[0], optional[0], essential[1]];
-	return essential;
+	const fits = (parts: string[]) => visibleWidth(join(parts)) <= width;
+
+	if (fits([title, status + preview, key, "click to restore"])) return [title, status + preview, key, "click to restore"];
+	if (fits([title, status + preview, key])) return [title, status + preview, key];
+	if (preview) {
+		// Cut the preview to the room that is left rather than lose it: a few words are enough to decide
+		// whether the answer is worth coming back for.
+		const room = width - visibleWidth(join([title, status, key]));
+		// The preview is plain text, so the resets truncateToWidth wraps around its ellipsis can simply go.
+		if (room >= MIN_PREVIEW_COLS) return [title, `${status}: ${truncateToWidth(state.preview ?? "", room - 2, "...").replace(/\x1b\[[0-9;]*m/g, "")}`, key];
+	}
+	if (fits([title, status, key, "click to restore"])) return [title, status, key, "click to restore"];
+	if (fits([title, status, key])) return [title, status, key];
+	return [title, key];
 }
 
 /** The whole line as plain text, cut to `width` with pi's usual "..." when even the essentials do not fit. */

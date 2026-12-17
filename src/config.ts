@@ -24,6 +24,8 @@ export interface AskSelectionConfig {
 	minimizeShortcut: string;
 	/** Let the explanation model read files through the side chat's read-only tools (read, list_dir, grep). */
 	tools: boolean;
+	/** Say once, on the first session after installation, what the opener shortcut does. */
+	startupHint: boolean;
 	/** Reasoning tier for the explanation model. Unset or "default" means the provider default. */
 	thinkingLevel?: ThinkingChoice;
 }
@@ -44,6 +46,7 @@ export const DEFAULT_CONFIG: Readonly<AskSelectionConfig> = {
 	imagePasteShortcut: "alt+v",
 	minimizeShortcut: "alt+h",
 	tools: true,
+	startupHint: true,
 };
 
 
@@ -107,6 +110,7 @@ export function mergeConfig(raw: unknown, base: Readonly<AskSelectionConfig> = D
 	if (typeof obj.imagePasteShortcut === "string" && obj.imagePasteShortcut.trim()) merged.imagePasteShortcut = obj.imagePasteShortcut.trim();
 	if (typeof obj.minimizeShortcut === "string" && obj.minimizeShortcut.trim()) merged.minimizeShortcut = obj.minimizeShortcut.trim();
 	if (typeof obj.tools === "boolean") merged.tools = obj.tools;
+	if (typeof obj.startupHint === "boolean") merged.startupHint = obj.startupHint;
 	if (isThinkingChoice(obj.thinkingLevel)) merged.thinkingLevel = obj.thinkingLevel;
 	else delete merged.thinkingLevel;
 	return merged;
