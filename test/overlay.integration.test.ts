@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { initTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { MAX_TOOL_CALLS } from "../src/side_tools.ts";
 import { TuiAltScreen, type Component, type OverlayHandle, type Terminal } from "@earendil-works/pi-tui";
 import register from "../src/index.ts";
 import { overlayWidth } from "../src/overlay_geometry.ts";
@@ -36,10 +37,12 @@ const keybindingsModule = (async () => {
 /** Drives the real Pi fullscreen renderer with a scripted model. */
 type DemoModel = { provider: string; id: string; reasoning: boolean; thinkingLevelMap?: Record<string, string | null> };
 
-function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTheme?: Theme; base?: Component } = {}) {
+function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTheme?: Theme; base?: Component; config?: object } = {}) {
 	const { KeybindingsManager } = keybindingsSync;
 	const directory = mkdtempSync(join(tmpdir(), "ask-selection-integration-"));
 	process.env.PI_CODING_AGENT_DIR = directory;
+	// The entry reads its config when it registers, so a test that needs settings writes them first.
+	if (options.config) writeFileSync(join(directory, "ask-selection.json"), JSON.stringify(options.config));
 	let input = (_: string) => {};
 	const terminal = {
 		rows: 30, columns: 80, kittyProtocolActive: false,
@@ -55,9 +58,12 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 	const notices: string[] = [];
 	const pasted: string[] = [];
 	/** Each call pops the next scripted behaviour; the default completes immediately with `reply`. */
-	const behaviours: Array<(signal: AbortSignal | undefined) => AsyncGenerator> = [];
+	/** Behaviours receive the request too, so a scripted tool call can look at what was sent. */
+	const behaviours: Array<(signal: AbortSignal | undefined, request: Request) => AsyncGenerator> = [];
+	let openCount = 0;
 	const context = {
 		mode: "tui",
+		cwd: directory,
 		model: mainModel,
 		scopedModels: options.scopedModels ?? [],
 		sessionManager: {
@@ -70,7 +76,7 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 				requests.push({ id: model.id, request, signal: streamOptions?.signal, streamOptions });
 				const behaviour = behaviours.shift();
 				if (behaviour) {
-					yield* behaviour(streamOptions?.signal);
+					yield* behaviour(streamOptions?.signal, request);
 					return;
 				}
 				yield { type: "done", message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } };
@@ -79,7 +85,8 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 		ui: {
 			notify: (message: string) => { notices.push(message); },
 			pasteToEditor: (text: string) => { pasted.push(text); },
-			custom: (factory: OverlayFactory, settings: { overlayOptions?: object }) => new Promise((resolve) => {
+			custom: (factory: OverlayFactory, settings: { overlayOptions?: object; onHandle?: (handle: OverlayHandle) => void }) => new Promise((resolve) => {
+				openCount++;
 				const keybindings = new KeybindingsManager({}, join(directory, "keybindings.json"));
 				const component = factory(tui, options.realTheme ?? { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text } as never, keybindings as never, (value) => {
 					handle.hide();
@@ -87,6 +94,8 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 				});
 				assert.ok(!(component instanceof Promise));
 				handle = tui.showOverlay(component as never, settings.overlayOptions as never);
+				// pi hands the handle to the caller this way; the extension hides and restores through it.
+				settings.onHandle?.(handle);
 				// Render synchronously so the first frame exists before any assertion reads it.
 				tui.renderNow();
 			}),
@@ -99,6 +108,16 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 	if (options.base) tui.addChild(options.base);
 	tui.start();
 	const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+	/** Tool calls and image loading go through the real file system and lazy imports; wait for them. */
+	const waitFor = (predicate: () => boolean, timeoutMs = 10_000) => new Promise<void>((resolve, reject) => {
+		const started = Date.now();
+		const tick = () => {
+			if (predicate()) { resolve(); return; }
+			if (Date.now() - started > timeoutMs) { reject(new Error("waitFor timed out")); return; }
+			setTimeout(tick, 10);
+		};
+		tick();
+	});
 	const key = (data: string) => input(data);
 	const mouse = (button: number, x: number, y: number, suffix = "M") => input(`\x1b[<${button};${x + 1};${y + 1}${suffix}`);
 	const bounds = () => { tui.renderNow(); assert.ok(tui.hasOverlay(), "overlay is open"); return handle.getBounds()!; };
@@ -111,7 +130,11 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 	const select = (value: string | undefined) => { source = value; };
 	const resize = (rows: number) => { terminal.rows = rows; };
 	const rawScreen = () => { tui.renderNow(); return tui.getScreenLines(); };
-	return { tui, requests, notices, behaviours, pasted, open: () => open!(), flush, key, mouse, bounds, screen, rawScreen, text, select, resize,
+	return { tui, requests, notices, behaviours, pasted, open: () => open!(), flush, waitFor, key, mouse, bounds, screen, rawScreen, text, select, resize,
+		directory,
+		write: (name: string, body: string | Buffer) => { writeFileSync(join(directory, name), body); },
+		isHidden: () => handle.isHidden(),
+		openCount: () => openCount,
 		settings: () => JSON.parse(readFileSync(join(directory, "ask-selection.json"), "utf8")),
 		close: () => {
 			tui.stop();
@@ -619,6 +642,169 @@ test("Shift+Tab on a model without reasoning says so instead of cycling", async 
 	h.bounds();
 	assert.ok(h.screen().some((line) => line.includes("does not support thinking")), "the user is told why nothing happened");
 	assert.ok(!h.notices.some((n) => n.includes("thinking level")), "nothing was changed or saved");
+	h.key("\x1b");
+	await opened;
+});
+
+// ---------- read-only tools ----------
+
+/** A scripted model that calls one tool instead of answering. */
+const toolCall = (name: string, args: Record<string, unknown>, id = "call_1") => async function* () {
+	yield { type: "done", message: { role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse" } };
+};
+const toolResults = (request: Request) => request.messages.filter((message) => message.role === "toolResult");
+/** A scripted model that answers with one short line. */
+const shortAnswer = (text: string) => async function* () {
+	yield { type: "done", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } };
+};
+/** The content parts of a user message, whatever the declared union. */
+const parts = (message: Request["messages"][number]): Array<{ type: string; text?: string; mimeType?: string }> => (Array.isArray(message.content) ? message.content as never : []);
+
+test("tools: the model reads a file, the result goes back, and the transcript shows what was read", async () => {
+	const h = create();
+	h.write("notes.txt", "the answer is forty-two\n");
+	h.select(selectedText);
+	const opened = h.open();
+	h.behaviours.push(toolCall("read", { path: "notes.txt" }), shortAnswer("The note says forty-two."));
+	h.key("what does the note say"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 2);
+	await h.flush();
+	assert.equal(h.requests.length, 2, "one round for the tool call, one for the answer");
+	assert.deepEqual(h.requests[0].request.tools?.map((tool) => tool.name), ["read", "list_dir", "grep"], "the model sees exactly the read-only tools");
+	const [result] = toolResults(h.requests[1].request);
+	assert.ok(result, "the tool result is fed back to the model");
+	assert.match(JSON.stringify(result.content), /forty-two/);
+	assert.equal(result.isError, false);
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("⤷ read notes.txt (line 1)")), "the transcript names the file that was read");
+	assert.ok(h.screen().some((line) => line.includes("file tools on")), "the source preview says tools are on");
+	h.key("\x1b");
+	await opened;
+});
+
+test("tools: a refused path comes back as an error result and its contents never leave the machine", async () => {
+	const h = create();
+	h.write(".env", "TOKEN=hunter2\n");
+	h.select(selectedText);
+	const opened = h.open();
+	h.behaviours.push(toolCall("read", { path: ".env" }));
+	h.key("read the env file"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 2);
+	const [result] = toolResults(h.requests[1].request);
+	assert.equal(result.isError, true);
+	assert.match(JSON.stringify(result.content), /Refused/);
+	assert.ok(!JSON.stringify(h.requests).includes("hunter2"), "the secret itself is in no request");
+	h.key("\x1b");
+	await opened;
+});
+
+test("tools: the call budget holds when the model keeps calling", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	for (let i = 0; i < MAX_TOOL_CALLS + 2; i++) h.behaviours.push(toolCall("list_dir", {}, `call_${i}`));
+	h.key("look around"); h.key("\r");
+	await h.waitFor(() => h.requests.length === MAX_TOOL_CALLS + 2);
+	await h.flush();
+	assert.equal(h.requests.length, MAX_TOOL_CALLS + 2, `rounds stop at ${MAX_TOOL_CALLS + 2} requests`);
+	const last = toolResults(h.requests[MAX_TOOL_CALLS + 1].request);
+	assert.ok(last.some((result) => JSON.stringify(result.content).includes("budget exhausted")), "the ninth call is told the budget is gone");
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("Request failed: The model kept calling tools")), "a model that ignores the budget is cut off, not looped on");
+	h.key("\x1b");
+	await opened;
+});
+
+test("tools: turned off, the model gets no tools and cannot read anything", async () => {
+	const h = create({ config: { tools: false } });
+	h.write("notes.txt", "secret-ish\n");
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("q"); h.key("\r");
+	await h.flush();
+	assert.equal(h.requests[0].request.tools, undefined, "no tool definitions are sent");
+	assert.ok(!JSON.stringify(h.requests[0].request.systemPrompt).includes("read-only tools"));
+	h.key("\x1b");
+	await opened;
+});
+
+// ---------- images ----------
+
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+
+test("images: a question that names an image file sends it as an image block next to the text", async () => {
+	const h = create();
+	h.write("shot.png", PNG);
+	h.select(selectedText);
+	const opened = h.open();
+	h.behaviours.push(shortAnswer("A screenshot."));
+	h.key("what is in shot.png?"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	await h.flush();
+	const first = h.requests[0].request.messages[0];
+	assert.equal(first.role, "user");
+	const image = parts(first).find((part) => part.type === "image");
+	assert.ok(image && image.type === "image", "the image rides along with the first user message");
+	assert.equal(image?.mimeType, "image/png");
+	const textPart = parts(first).find((part) => part.type === "text");
+	assert.match(textPart?.text ?? "", /<question>\nwhat is in\?\n<\/question>/, "the path itself is dropped from the text");
+	assert.equal(h.requests[0]?.request.systemPrompt?.includes("attach images"), true, "the system prompt explains the image");
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("You: what is in [image]?")), "the transcript shows a marker instead of the path");
+	h.key("\x1b");
+	await opened;
+});
+
+test("images: with nothing selected, an image in the question is a valid source", async () => {
+	const h = create();
+	h.write("shot.png", PNG);
+	h.select(undefined);
+	const opened = h.open();
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("Nothing selected")), "the overlay asks for text or an image");
+	h.key("shot.png"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	await h.flush();
+	assert.equal(h.requests.length, 1, "an attached image is enough to submit");
+	const textPart = parts(h.requests[0].request.messages[0]).find((part) => part.type === "text")?.text ?? "";
+	assert.match(textPart, /\[No text selection: the user attached 1 image to ask about\.\]/);
+	assert.ok(!textPart.includes("<selection>"), "no empty selection block is sent");
+	h.key("\x1b");
+	await opened;
+});
+
+test("images: the paste key with no image on the clipboard says so instead of failing silently", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\x1bv");
+	// Reading the clipboard may shell out (powershell.exe on WSL, xclip elsewhere): give it time.
+	await h.waitFor(() => h.screen().some((line) => line.includes("No image on the clipboard")) || h.screen().some((line) => line.includes("pi-clipboard")));
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("No image on the clipboard")), "the user learns why nothing was attached");
+	h.key("\x1b");
+	await opened;
+});
+
+// ---------- hide and restore ----------
+
+test("hide: Alt+H hides the overlay without losing the chat; the opener brings it back", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("q"); h.key("\r");
+	await h.flush();
+	h.key("\x1bh");
+	await h.flush();
+	assert.equal(h.isHidden(), true, "the overlay is hidden, not closed");
+	assert.ok(h.notices.some((notice) => notice.includes("brings it back")), "the user is told how to get it back");
+	assert.equal(h.openCount(), 1);
+	// Pressing the opener again restores the same overlay instead of opening a second one.
+	await h.open();
+	assert.equal(h.isHidden(), false, "the overlay is back");
+	assert.equal(h.openCount(), 1, "no second overlay was created");
+	h.bounds();
+	assert.ok(h.screen().some((line) => line.includes("Answer line")), "the earlier answer is still there");
 	h.key("\x1b");
 	await opened;
 });

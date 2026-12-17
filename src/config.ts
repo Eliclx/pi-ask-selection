@@ -18,6 +18,12 @@ export interface AskSelectionConfig {
 	shortcut: string;
 	/** Shortcut that opens the thinking-level picker inside the overlay. */
 	thinkingShortcut: string;
+	/** Shortcut that pastes an image from the clipboard into the question (pi's own paste-image key is honoured as well). */
+	imagePasteShortcut: string;
+	/** Shortcut that hides the overlay without closing it; the opener shortcut brings it back. */
+	minimizeShortcut: string;
+	/** Let the explanation model read files through the side chat's read-only tools (read, list_dir, grep). */
+	tools: boolean;
 	/** Reasoning tier for the explanation model. Unset or "default" means the provider default. */
 	thinkingLevel?: ThinkingChoice;
 }
@@ -35,6 +41,9 @@ export const DEFAULT_CONFIG: Readonly<AskSelectionConfig> = {
 	contextMessages: 3,
 	shortcut: "alt+q",
 	thinkingShortcut: "alt+t",
+	imagePasteShortcut: "alt+v",
+	minimizeShortcut: "alt+h",
+	tools: true,
 };
 
 
@@ -95,6 +104,9 @@ export function mergeConfig(raw: unknown, base: Readonly<AskSelectionConfig> = D
 	}
 	if (typeof obj.shortcut === "string" && obj.shortcut.trim()) merged.shortcut = obj.shortcut.trim();
 	if (typeof obj.thinkingShortcut === "string" && obj.thinkingShortcut.trim()) merged.thinkingShortcut = obj.thinkingShortcut.trim();
+	if (typeof obj.imagePasteShortcut === "string" && obj.imagePasteShortcut.trim()) merged.imagePasteShortcut = obj.imagePasteShortcut.trim();
+	if (typeof obj.minimizeShortcut === "string" && obj.minimizeShortcut.trim()) merged.minimizeShortcut = obj.minimizeShortcut.trim();
+	if (typeof obj.tools === "boolean") merged.tools = obj.tools;
 	if (isThinkingChoice(obj.thinkingLevel)) merged.thinkingLevel = obj.thinkingLevel;
 	else delete merged.thinkingLevel;
 	return merged;

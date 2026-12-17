@@ -1,29 +1,34 @@
 /**
- * 组装发给解释模型的上下文：选中片段 + 所属消息 + 最近几条对话。
- * 设计目标：
- * - 解释请求与主对话完全隔离，这里是唯一碰 session 数据的地方，且只读
- * - 首条 user message 在多轮追问间保持不变 → 后续轮次命中 prefix 缓存
- * 纯逻辑，不依赖 pi 运行时，可独立测试。
+ * Assembles the context sent to the explanation model: selected passage + the message it belongs
+ * to + the most recent turns, followed by the overlay's own Q&A turns.
+ * Design goals:
+ * - The explanation request is fully isolated from the main conversation; this is the only module
+ *   that touches session data, and it only reads.
+ * - The first user message stays byte-identical across follow-ups, so later turns hit the prefix
+ *   cache.
+ * Pure logic with no pi runtime dependency, so it is unit-tested on its own.
  */
-import type { AssistantMessage, Message, TextContent, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent, Message, TextContent, UserMessage } from "@earendil-works/pi-ai";
 
-/** session 分支里的一条记录；只关心 type 和 message */
+/** One record of the session branch; only `type` and `message` matter here. */
 export interface BranchEntry {
 	type: string;
 	message?: unknown;
 }
 
 export interface Background {
-	/** 选中片段所属消息的角色；没定位到为 undefined */
+	/** Role of the message the selection belongs to; undefined when it could not be located. */
 	ownerRole?: "user" | "assistant";
-	/** 已格式化的对话背景（给模型看的纯文本块） */
+	/** The formatted conversation background (a plain-text block for the model). */
 	contextBlock: string;
 }
 
-/** 一轮已完成的问答；answer 直接保留模型返回的原消息对象 */
+/** One completed Q&A turn. `answer` keeps the model's raw message object. */
 export interface Exchange {
 	question: string;
 	answer: AssistantMessage;
+	/** What the side chat's tools read while answering, shown in the transcript as muted lines. */
+	notes?: string[];
 }
 
 export interface BackgroundInput {
@@ -47,22 +52,43 @@ Rules:
 2. The passage may come from anywhere and has no additional conversation context; do not assume any.
 3. The user may ask follow-up questions; they usually still refer to the same passage.`;
 
-/** 单条背景消息最多带这么多字符，避免长消息把解释请求撑大 */
+/** Appended when the side chat may call its read-only file tools. */
+export const TOOLS_RULES = `You can call three read-only tools when that helps answer: read (a text file or an image file), list_dir, and grep. Relative paths resolve to the current working directory. You cannot run commands, change files, or read anything these tools refuse; never try to work around a refusal. Name the files you looked at in your answer.`;
+
+/** Appended when the question carries images. */
+export const IMAGE_RULES = `The user may attach images (for example a screenshot). They arrive as image content in the user's message; refer to them as "the image".`;
+
+export interface SystemPromptInput {
+	hasBackground: boolean;
+	tools: boolean;
+	image: boolean;
+}
+
+/** The system prompt for one request. It stays the same for the whole overlay session so the prefix cache keeps working. */
+export function systemPromptFor({ hasBackground, tools, image }: SystemPromptInput): string {
+	const rules = [hasBackground ? SYSTEM_PROMPT : PASTED_SYSTEM_PROMPT];
+	if (tools) rules.push(TOOLS_RULES);
+	if (image) rules.push(IMAGE_RULES);
+	return rules.join("\n");
+}
+
+/** A background message carries at most this many characters, so a long one cannot swamp the request. */
 const MAX_MESSAGE_CHARS = 4000;
-/** 用选中片段的前 N 个归一化字符做定位 */
+/** The first N normalised characters of the selection are used to locate its message. */
 const NEEDLE_CHARS = 60;
-/** 短于这个长度不尝试定位（避免一个词匹配到一堆消息） */
+/** Shorter selections are not located (a few characters would match many messages). */
 const MIN_NEEDLE_CHARS = 8;
 
 /**
- * 把文本压成"匹配键"：去掉 Markdown 标记、框线和全部空白。
- * 屏幕复制件有折行空格、源文本有 `**` 变成的空格，两边都抹掉才能对上。
+ * Reduce text to a matching key: drop Markdown markers, box-drawing characters and all whitespace.
+ * The screen copy has wrapped-line spaces and the source has spaces where `**` was; both must go
+ * for the two to line up.
  */
 export function normalizeForMatch(text: string): string {
 	return text.replace(/[\u2500-\u257F]|[*_`#>|~]|\s+/g, "");
 }
 
-/** 取一条消息里的纯文本（跳过 thinking、tool call、图片） */
+/** The plain text of a message (skipping thinking, tool calls and images). */
 export function extractText(message: Message): string {
 	const content = message.content as unknown;
 	if (typeof content === "string") return content;
@@ -73,7 +99,7 @@ export function extractText(message: Message): string {
 		.join("\n");
 }
 
-/** 定位选中片段所属消息，并组装背景块 */
+/** Locate the message the selection belongs to and assemble the background block. */
 export function buildBackground({ selection, entries, recentCount }: BackgroundInput): Background {
 	const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
 	for (const entry of entries) {
@@ -114,17 +140,23 @@ export function buildBackground({ selection, entries, recentCount }: BackgroundI
 	};
 }
 
-/** 首条 user message：选中片段 + 背景 + 第一个问题。多轮间保持不变 */
-export function wrapFirstQuestion(selection: string, background: Background | undefined, question: string): string {
-	const parts = [`<selection>\n${selection.trim()}\n</selection>`];
+/** The first user message: selection + background + first question. Unchanged across follow-ups. */
+export function wrapFirstQuestion(selection: string, background: Background | undefined, question: string, imageCount = 0): string {
+	const parts: string[] = [];
+	if (selection) parts.push(`<selection>\n${selection.trim()}\n</selection>`);
+	else if (imageCount > 0) parts.push(`[No text selection: the user attached ${imageCount} image${imageCount === 1 ? "" : "s"} to ask about.]`);
 	const block = background?.contextBlock;
 	if (block) parts.push(`<context>\n${block}\n</context>`);
-	parts.push(`<question>\n${question}\n</question>`);
+	parts.push(`<question>\n${question || "(see the attached image)"}\n</question>`);
 	return parts.join("\n\n");
 }
 
-export function userMessage(text: string): UserMessage {
-	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+export function userMessage(text: string, images: readonly ImageContent[] = []): UserMessage {
+	return {
+		role: "user",
+		content: [{ type: "text", text }, ...images],
+		timestamp: Date.now(),
+	};
 }
 
 export function textOf(message: AssistantMessage): string {
@@ -135,20 +167,24 @@ export function textOf(message: AssistantMessage): string {
 }
 
 /**
- * 拼出一次解释请求的 messages：
- * U1 A1 U2 A2 … Uk Ak U(当前)。U1 携带选中片段与背景，之后不再变化。
+ * Build the messages of one explanation request:
+ * U1 A1 U2 A2 … Uk Ak U(current). U1 carries the selection and background and never changes.
+ * `images` (when any) ride along with the current question.
  */
 export function assembleMessages(
 	selection: string,
 	background: Background | undefined,
 	history: readonly Exchange[],
 	question: string,
+	images: readonly ImageContent[] = [],
 ): Message[] {
-	const messages: Message[] = [userMessage(wrapFirstQuestion(selection, background, history[0]?.question ?? question))];
+	const firstQuestion = history[0]?.question ?? question;
+	const firstImages = history.length === 0 ? images : [];
+	const messages: Message[] = [userMessage(wrapFirstQuestion(selection, background, firstQuestion, firstImages.length), firstImages)];
 	for (let i = 0; i < history.length; i++) {
 		messages.push(history[i].answer);
 		if (i < history.length - 1) messages.push(userMessage(history[i + 1].question));
 	}
-	if (history.length > 0) messages.push(userMessage(question));
+	if (history.length > 0) messages.push(userMessage(question, images));
 	return messages;
 }

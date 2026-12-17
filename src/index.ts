@@ -1,14 +1,19 @@
 /**
- * ask-selection 入口：注册快捷键与 /ask 命令，把各模块粘起来。
- * 触发层只做三件事：读选区 → 开浮层 → 关浮层时按需插入编辑器；外加模型解析与配置写回。
+ * ask-selection entry point: registers the shortcut and the /ask command and glues the modules
+ * together. The trigger layer does three things: read the selection → open the overlay → on close,
+ * insert into the editor if asked. It also resolves the model, runs the request loop (tools, images)
+ * and writes settings back.
  */
 import { join } from "node:path";
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import type { KeyId, OverlayHandle, TUI } from "@earendil-works/pi-tui";
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
 import { reasoningFor, type ThinkingChoice } from "./thinking_level.ts";
 import { AskOverlay } from "./ask_overlay.ts";
-import { assembleMessages, buildBackground, PASTED_SYSTEM_PROMPT, SYSTEM_PROMPT, textOf, type Exchange } from "./context_builder.ts";
+import { normalizeImage, pasteClipboardImage } from "./clipboard_image.ts";
+import { assembleMessages, buildBackground, systemPromptFor, textOf, type Exchange } from "./context_builder.ts";
 import {
 	formatModelRef,
 	loadConfig,
@@ -18,36 +23,53 @@ import {
 	type ModelRef,
 } from "./config.ts";
 import { overlayWidth } from "./overlay_geometry.ts";
-import type { KeyId } from "@earendil-works/pi-tui";
+import { extractImagePaths } from "./question_images.ts";
 import { readSelection } from "./selection.ts";
+import { MAX_TOOL_CALLS, runSideTool, SIDE_TOOLS, toolResultMessage } from "./side_tools.ts";
 
 type StreamOptions = Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[2];
+
+/** What one opener call needs to know about an overlay that is already open. */
+interface OverlayState {
+	handle: OverlayHandle | undefined;
+	/** Hidden by the user; the opener brings it back instead of opening a second one. */
+	minimized: boolean;
+}
 
 export default function (pi: ExtensionAPI) {
 	const configPath = join(getAgentDir(), "ask-selection.json");
 	const config = loadConfig(configPath);
-	const open = (ctx: ExtensionContext) => openOverlay(ctx, config, configPath);
+	// One overlay per session: a hidden one is restored rather than duplicated.
+	const state: OverlayState = { handle: undefined, minimized: false };
+	const open = (ctx: ExtensionContext) => openOverlay(ctx, config, configPath, state);
 
 	pi.registerShortcut(config.shortcut as Parameters<ExtensionAPI["registerShortcut"]>[0], {
 		description: "Ask about a selection in a separate overlay (nothing is added to the main session)",
 		handler: open,
 	});
 	pi.registerCommand("ask", {
-		description: "Ask about a selection in a separate overlay (paste text if nothing is selected)",
+		description: "Ask about a selection in a separate overlay (paste text or an image if nothing is selected)",
 		handler: async (_args, ctx) => {
 			await open(ctx);
 		},
 	});
 }
 
-async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, configPath: string): Promise<void> {
+async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, configPath: string, state: OverlayState): Promise<void> {
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify("ask-selection is only available in interactive mode", "error");
 		return;
 	}
+	// A hidden overlay keeps its chat; bring it back rather than asking the user to start over.
+	if (state.minimized && state.handle) {
+		state.handle.setHidden(false);
+		state.handle.focus();
+		state.minimized = false;
+		return;
+	}
 	const initial = resolveModel(ctx, config.model);
 	if (!initial) return;
-	// 用户在浮层里切模型后，后续请求立刻用新模型，不用等 /reload
+	// A model switch inside the overlay applies to the very next request, without /reload.
 	const live = { model: initial };
 	// Mirror the built-in picker: when the session is narrowed with --models/enabledModels, only list those.
 	const scoped = ctx.scopedModels.length > 0 ? ctx.scopedModels.map((entry) => entry.model) : ctx.modelRegistry.getAvailable();
@@ -71,7 +93,7 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 	const inserted = await ctx.ui.custom<string | null>(
 		(tui, theme, keybindings, done) => {
 			liveTui = tui;
-			// 选区要在浮层弹出前同步读取：这是 pi 内部状态，晚一步可能被重绘清掉
+			// Read the selection before the overlay pops up: it is pi-internal state that a repaint may clear.
 			const selection = readSelection(tui) ?? "";
 			// Pasted text may come from elsewhere: do not attach main-session background to it.
 			const background = selection ? buildBackground({
@@ -94,6 +116,20 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 				// Honour a user remap of pi's own "cycle thinking level" key; fall back to pi's default.
 				thinkingCycleKeys: keybindings.getKeys("app.thinking.cycle" as never),
 				thinkingShortcut: config.thinkingShortcut as KeyId,
+				toolsEnabled: config.tools,
+				// pi's own paste-image binding (alt+v / ctrl+v depending on platform) plus the configured key.
+				imagePasteShortcut: config.imagePasteShortcut as KeyId,
+				imagePasteKeys: [config.imagePasteShortcut as KeyId, ...keybindings.getKeys("app.clipboard.pasteImage" as never)],
+				pasteImage: pasteClipboardImage,
+				cwd: ctx.cwd,
+				minimizeShortcut: config.minimizeShortcut as KeyId,
+				onMinimize: () => {
+					if (!state.handle) return;
+					state.handle.setHidden(true);
+					state.handle.unfocus();
+					state.minimized = true;
+					ctx.ui.notify(`ask-selection: overlay hidden — ${config.shortcut} (or /ask) brings it back`, "info");
+				},
 				onThinkingChange: (choice) => {
 					config.thinkingLevel = choice;
 					const saved = saveConfig({ thinkingLevel: choice }, configPath);
@@ -106,7 +142,7 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 					return true;
 				},
 				onModelChange: (ref) => {
-					// 列表来自会话范围，这里一定能找到；找不到就保持原模型，不写配置
+					// The list comes from the session scope, so the record exists; if not, keep the current model and do not save.
 					const found = ctx.modelRegistry.find(ref.provider, ref.id);
 					if (!found) {
 						ctx.ui.notify("That model is no longer available; keeping the current one", "warning");
@@ -123,8 +159,8 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 					);
 					return true;
 				},
-				ask: (source, question, signal, onText) =>
-					askModel(ctx, live.model, source, background, history, question, signal, onText, config.thinkingLevel),
+				ask: (source, question, signal, onText, onActivity) =>
+					askModel(ctx, live.model, source, background, history, question, signal, onText, onActivity, config.thinkingLevel, config.tools),
 				onInsert: (text) => done(text),
 				onClose: () => done(null),
 			});
@@ -133,8 +169,12 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 			overlay: true,
 			overlayOptions,
 			blocked: { kind: "question", message: "Ask about selection" },
+			// The handle is what hiding and restoring the overlay need.
+			onHandle: (handle) => { state.handle = handle; },
 		},
 	);
+	state.handle = undefined;
+	state.minimized = false;
 
 	if (inserted) ctx.ui.pasteToEditor(inserted);
 }
@@ -164,9 +204,32 @@ function resolveModel(ctx: ExtensionContext, spec: string): Model<Api> | undefin
 	return fallback ?? undefined;
 }
 
+/** Load the image files a question refers to and normalise them the way pi does before sending. */
+async function loadImages(paths: readonly string[], signal: AbortSignal): Promise<ImageContent[]> {
+	const images: ImageContent[] = [];
+	for (const path of paths) {
+		if (signal.aborted) break;
+		try {
+				const raw = await readFile(path);
+			const mime: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+			const mimeType = mime[extname(path).toLowerCase()] ?? "image/png";
+			const normalized = await normalizeImage(new Uint8Array(raw), mimeType);
+			images.push({ type: "image", data: normalized.data, mimeType: normalized.mimeType });
+		} catch {
+			// A path that cannot be read is skipped; the text still goes out.
+		}
+	}
+	return images;
+}
+
 /**
- * 发一次解释请求。走 modelRegistry 直连 provider，不经过 agent session：
- * 不写 session 文件、不进 active branch，主对话的 prompt 缓存不受影响。
+ * Run one question to completion.
+ *
+ * It goes straight to the provider through the model registry, not through the agent session:
+ * nothing is written to the session file or the active branch, so the main conversation's prompt
+ * cache is untouched. When tools are enabled the model may call them; each round appends the
+ * assistant message and the tool results, and the first user message never changes, so the
+ * prefix cache keeps hitting across rounds and follow-ups.
  */
 async function askModel(
 	ctx: ExtensionContext,
@@ -177,30 +240,64 @@ async function askModel(
 	question: string,
 	signal: AbortSignal,
 	onText: (text: string) => void,
+	onActivity: (line: string) => void,
 	thinkingLevel: ThinkingChoice | undefined,
+	toolsEnabled: boolean,
 ): Promise<AssistantMessage> {
-	const messages = assembleMessages(selection, background, history, question);
+	// pi-ai wants a mutable array; the definitions themselves are shared and never changed.
+	const tools: Tool[] | undefined = toolsEnabled ? [...SIDE_TOOLS] : undefined;
+	// Image paths in the question (inserted by the paste-image key, or typed) become image blocks.
+	const { text: questionText, images: imagePaths } = extractImagePaths(question, ctx.cwd);
+	const images = imagePaths.length ? await loadImages(imagePaths, signal) : [];
+	const hasImage = images.length > 0;
+	const systemPrompt = systemPromptFor({ hasBackground: Boolean(background?.contextBlock), tools: Boolean(tools), image: hasImage });
+	const messages = assembleMessages(selection, background, history, questionText, images);
 	// Clamp to what this model supports: a saved tier survives a model switch instead of failing.
-	const options: StreamOptions = { signal, ...(reasoningFor(model, thinkingLevel) ? { reasoning: reasoningFor(model, thinkingLevel) } : {}) };
-	// 没有对话背景 = 用户显式粘贴的文本：系统提示词不能声称“从对话里选中”
-	const systemPrompt = background?.contextBlock ? SYSTEM_PROMPT : PASTED_SYSTEM_PROMPT;
-	// streamSimple：provider 中立的思考等级参数，不用关心各家 API 字段名
-	const stream = ctx.modelRegistry.streamSimple(model, { systemPrompt, messages }, options);
+	const tier = reasoningFor(model, thinkingLevel);
+	const options: StreamOptions = { signal, ...(tier ? { reasoning: tier } : {}) };
 
-	for await (const event of stream) {
-		if (event.type === "text_delta") {
-			onText(textOf(event.partial));
-		} else if (event.type === "done") {
-			history.push({ question, answer: event.message });
-			return event.message;
-		} else if (event.type === "error") {
-			// 取消：保留已收到的部分，后续追问仍能看到
-			if (event.reason === "aborted") {
+	// Text already shown from earlier rounds stays on screen; the next round continues below it.
+	let shown = "";
+	let calls = 0;
+	for (let round = 0; ; round++) {
+		const stream = ctx.modelRegistry.streamSimple(model, { systemPrompt, messages, ...(tools ? { tools } : {}) }, options);
+		let final: AssistantMessage | undefined;
+		for await (const event of stream) {
+			if (event.type === "text_delta") {
+				onText(shown + textOf(event.partial));
+			} else if (event.type === "done") {
+				final = event.message;
+			} else if (event.type === "error") {
 				history.push({ question, answer: event.error });
 				return event.error;
 			}
-			throw new Error(event.error.errorMessage ?? event.reason);
+		}
+		if (!final) throw new Error("The model returned no message");
+		const toolCalls = final.content.filter((part): part is ToolCall => part.type === "toolCall");
+		if (!tools || toolCalls.length === 0) {
+			history.push({ question, answer: final });
+			return final;
+		}
+		// A cancelled request stops here: the partial message is what the user keeps.
+		if (signal.aborted) return { ...final, stopReason: "aborted" };
+		// Past the budget every call is answered with "exhausted"; a model that still keeps calling is cut off
+		// rather than looped forever. The last round has already been given that chance.
+		if (round >= MAX_TOOL_CALLS + 1) throw new Error(`The model kept calling tools after ${calls} call(s); stopped`);
+		messages.push(final);
+		const said = textOf(final).trim();
+		if (said) shown += `${said}\n\n`;
+		for (const call of toolCalls) {
+			if (signal.aborted) break;
+			if (calls >= MAX_TOOL_CALLS) {
+				messages.push(toolResultMessage(call, { content: [{ type: "text", text: "Tool call budget exhausted for this question; answer with what you already have." }], isError: true, touched: [], summary: "" }));
+				continue;
+			}
+			calls++;
+			const args = call.arguments as Record<string, unknown>;
+			onActivity(`${call.name} ${typeof args?.path === "string" ? args.path : typeof args?.pattern === "string" ? `"${args.pattern}"` : ""}`.trim());
+			const result = await runSideTool(call.name, args, { cwd: ctx.cwd, signal, processImage: normalizeImage });
+			if (result.summary) onActivity(result.summary);
+			messages.push(toolResultMessage(call, result));
 		}
 	}
-	throw new Error("The model returned no result");
 }

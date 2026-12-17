@@ -35,12 +35,18 @@ Sign in using `/login` in the separate agent directory if you want to make real 
 | **Alt+M** | Choose an explanation model. The header shows the active model. |
 | **Shift+Tab** | Cycle the explanation model's thinking level, exactly like in the main session. The list is the one *this model* supports, and wraps around through `provider default`. A model without reasoning says so instead of cycling. |
 | **Alt+T** | Open the thinking-level picker and pick a tier directly. |
+| **Alt+V** | Attach the clipboard image to the question, exactly like pi's own paste-image key (pi's binding is honoured too). The image is stored as a temporary file and its path is inserted; it is sent as an image next to your text. |
+| **Alt+H** | Hide the overlay without closing it, so the transcript behind it can be read. **Alt+Q** or **`/ask`** brings it back with its chat intact; a request in flight keeps running. On wide terminals the `Alt+H hide` label at the right end of the title bar is a button for the same thing. |
 | **Esc** | Cancel a streamed answer, or close the idle overlay. If a provider ignores the cancel, a second **Esc** closes the overlay anyway. While waiting, the overlay shows how long the model has been thinking (`thinking 8s · Esc cancels`). |
 | **Ctrl+E** | After at least one answer: choose how much of the side chat to insert into the main editor as a draft, without sending it — the last answer only (default), the whole exchange, or the whole exchange plus the source passage. Before the first answer it does nothing. |
 | **Wheel / ↑ / ↓ / PgUp / PgDn / Ctrl+Home / Ctrl+End** | Scroll the answer when it overflows. Scrolling to the bottom resumes following a streaming answer. |
 | **Drag the title bar** | Move the overlay in fullscreen mode. It is labelled `draggable`. |
 
-The overlay keeps the source passage and a one-line note of what will be sent (`sent: selection + chat background`, or `sent: passage + this chat only`) visible above the question box, so you can check before pressing Enter. If the terminal is too small to show the source, Enter is refused until the window is enlarged.
+The overlay keeps the source passage and a one-line note of what will be sent (`sent: selection + chat background`, or `sent: passage + this chat only`) visible above the question box, so you can check before pressing Enter. If the terminal is too small to show the source, Enter is refused until the window is enlarged. When file tools are on, a second line says so (`file tools on: read · list_dir · grep`).
+
+**File tools.** With `tools: true` (the default) the explanation model can call three read-only tools when that helps answer: `read` (a text file as numbered lines, or an image file as an image), `list_dir`, and `grep`. Nothing is executed and nothing is modified. Paths that hold credentials (`~/.ssh`, `~/.aws`, `.git`, `.env*`, key files, `~/.npmrc`, …) are refused before anything is opened, each question gets at most 8 tool calls, and the transcript shows every file the model read (`⤷ read src/a.ts (lines 1–40)`). Relative paths resolve to pi's working directory; on WSL a Windows path such as `E:\dir\file` is read from `/mnt/e/dir/file`.
+
+**Images.** Press **Alt+V** to attach the clipboard image, or type the path of any png, jpg, gif or webp file into the question. The path is replaced by the image when the request is sent. With nothing selected, an attached image alone is a valid source. Whether the image can be understood depends on the model: a model without image input will say so or fail, and the overlay shows the provider's error.
 
 **No selection?** Copy the passage, open the overlay, then use your terminal's normal paste action (for example **Ctrl+Shift+V** in Windows Terminal or many Linux terminals, **Cmd+V** on macOS). The first explicit paste becomes the source passage. It is previewed and is **not** submitted until you press Enter. Pi's plain/regular terminal mode uses this path too.
 
@@ -59,17 +65,20 @@ Example (setting `model` to `current` restores the default):
   "model": "current",
   "shortcut": "alt+q",
   "thinkingShortcut": "alt+t",
+  "imagePasteShortcut": "alt+v",
+  "minimizeShortcut": "alt+h",
   "thinkingLevel": "default",
-  "contextMessages": 3
+  "contextMessages": 3,
+  "tools": true
 }
 ```
 
-The opener shortcut defaults to `alt+q` (q for question); `alt+a` was deliberately avoided because WeChat uses it for screenshots. Use `provider/model-id` for a fixed model, e.g. `zai-coding-cn/glm-5.4` if your Pi catalog includes it. `thinkingLevel` is one of `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; the tiers a given model actually supports depend on the model (see above). `contextMessages` controls the number of recent text messages included alongside a matched source message. Run `/reload` after editing the file by hand.
+The opener shortcut defaults to `alt+q` (q for question); `alt+a` was deliberately avoided because WeChat uses it for screenshots. Use `provider/model-id` for a fixed model, e.g. `zai-coding-cn/glm-5.4` if your Pi catalog includes it. `thinkingLevel` is one of `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; the tiers a given model actually supports depend on the model (see above). `contextMessages` controls the number of recent text messages included alongside a matched source message. `tools: false` turns the file tools off. `imagePasteShortcut` and `minimizeShortcut` change the two keys inside the overlay. Run `/reload` after editing the file by hand.
 
 ## Privacy and compatibility
 
-- On submission, the selected or pasted text and side-conversation turns are sent to the popup's configured model provider. For a Pi transcript selection, the request can also include the matching message and recent text messages. Explicitly pasted passages do **not** include main-session background. The extension does not read the clipboard itself.
-- The extension makes a direct model request without tools. It does not add side turns to the main session history; this does not imply that the model provider retains no data. Closing the overlay discards its in-memory chat. Drafts are only sent to the main session if you submit them yourself.
+- On submission, the selected or pasted text and side-conversation turns are sent to the popup's configured model provider. For a Pi transcript selection, the request can also include the matching message and recent text messages. Explicitly pasted passages do **not** include main-session background. Attached images and the contents of files the model reads with its tools are sent as well. The extension reads the clipboard only when you press the image-paste key, and only for an image.
+- The extension makes a direct model request with at most three read-only file tools (see *File tools*); no commands are run and nothing is modified. It does not add side turns to the main session history; this does not imply that the model provider retains no data. Closing the overlay discards its in-memory chat. Drafts are only sent to the main session if you submit them yourself.
 - Native transcript selection uses an internal Pi fullscreen method. If it changes, open the popup and explicitly paste instead. Terminal mouse and keyboard handling can vary by host and multiplexer.
 
 ## Development

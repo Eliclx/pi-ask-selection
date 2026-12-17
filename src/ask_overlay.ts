@@ -11,6 +11,7 @@ import type { Component, Focusable, SelectItem, TUI, TuiMouseEvent, TuiMouseEven
 import { Input, Markdown, SelectList, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { textOf, type Exchange } from "./context_builder.ts";
 import { readPastedSelection } from "./selection.ts";
+import { displayQuestion, extractImagePaths } from "./question_images.ts";
 import { formatModelRef, parseModelSpec, type ModelRef } from "./config.ts";
 import { paintBackground } from "./surface_paint.ts";
 import { nextThinkingChoice, thinkingChoiceFromValue, thinkingOptions, thinkingLabel, type ThinkingChoice } from "./thinking_level.ts";
@@ -52,8 +53,22 @@ export interface AskOverlayDeps {
 	onThinkingChange: (choice: ThinkingChoice) => boolean;
 	/** The user switched the model inside the overlay. */
 	onModelChange: (model: ModelRef) => boolean;
-	/** Start one explanation request. `onText` receives the full text so far; resolves the model's raw message (the partial one, marked aborted, when cancelled). */
-	ask: (selection: string, question: string, signal: AbortSignal, onText: (text: string) => void) => Promise<AssistantMessage>;
+	/** Read-only file tools are available to the model; the source preview says so. */
+	toolsEnabled: boolean;
+	/** The configured image-paste key; shown in hints. */
+	imagePasteShortcut: KeyId;
+	/** Keys that paste an image from the clipboard: the configured one plus pi's own paste-image binding. */
+	imagePasteKeys: readonly KeyId[];
+	/** Stores the clipboard image as a file and returns its path; undefined when there is no image or pasting is unavailable. */
+	pasteImage: () => Promise<string | undefined>;
+	/** The working directory that image paths in the question resolve against. */
+	cwd: string;
+	/** Shortcut that hides the overlay without closing it; the opener brings it back. */
+	minimizeShortcut: KeyId;
+	/** The user hid the overlay. */
+	onMinimize: () => void;
+	/** Start one explanation request. `onText` receives the full text so far; `onActivity` reports each tool call as a short line; resolves the model's raw message (the partial one, marked aborted, when cancelled). */
+	ask: (selection: string, question: string, signal: AbortSignal, onText: (text: string) => void, onActivity: (line: string) => void) => Promise<AssistantMessage>;
 	/** The user chose what to carry back into the main editor. */
 	onInsert: (text: string) => void;
 	onClose: () => void;
@@ -79,6 +94,11 @@ const INSERT_LABELS: Record<InsertChoice, string> = {
 	"all": "the whole exchange",
 	"with-source": "the whole exchange + the source passage",
 };
+
+/** "alt+h" → "Alt+H", for hints that name a configured key. */
+function keyLabel(key: string): string {
+	return key.split("+").map((part) => (part === "alt" || part === "ctrl" || part === "shift" ? part[0].toUpperCase() + part.slice(1) : part.toUpperCase())).join("+");
+}
 
 const SELECTION_PREVIEW_LINES = 3;
 const CHROME_ROWS = 3; // 标题、输入、快捷键提示
@@ -131,6 +151,10 @@ export class AskOverlay implements Component, Focusable {
 	/** When the current request started; drives the elapsed-time indicator. */
 	private startedAt: number | undefined;
 	private elapsedTimer: ReturnType<typeof setInterval> | undefined;
+	/** Tool activity of the request in flight, shown as muted lines above the answer. */
+	private pendingNotes: string[] = [];
+	/** Width of the last layout; the title bar's hide label is hit-tested against it. */
+	private lastWidth = 0;
 
 	constructor(deps: AskOverlayDeps) {
 		this.deps = deps;
@@ -142,6 +166,14 @@ export class AskOverlay implements Component, Focusable {
 	handleInput(data: string): void {
 		if (this.picker) {
 			this.handlePickerInput(data);
+			return;
+		}
+		if (this.deps.imagePasteKeys.some((key) => matchesKey(data, key))) {
+			void this.handlePasteImage();
+			return;
+		}
+		if (matchesKey(data, this.deps.minimizeShortcut)) {
+			this.deps.onMinimize();
 			return;
 		}
 		if (!this.selection) {
@@ -210,6 +242,12 @@ export class AskOverlay implements Component, Focusable {
 		if (event.type === "press") {
 			this.titleGrab = undefined;
 			if (event.button === "left" && event.y === 0 && event.height >= CHROME_ROWS) {
+				// The "hide" label at the right end of the title bar is a button.
+				const hide = this.hideHint();
+				if (hide && event.x >= this.lastWidth - 1 - hide.length) {
+					this.deps.onMinimize();
+					return { handled: true, render: false };
+				}
 				this.titleGrab = { x: event.x, y: event.y };
 				return { capture: true, render: false };
 			}
@@ -288,7 +326,7 @@ export class AskOverlay implements Component, Focusable {
 
 	private handleSubmit(): void {
 		if (this.phase === "streaming") return;
-		if (!this.selection) return; // Wait for an explicit paste; never submit an empty source.
+		if (!this.hasSource()) return; // Wait for an explicit paste or image; never submit an empty source.
 		// Compute this here instead of trusting the last repaint: the terminal may have been
 		// resized since. Never send a source the user cannot see.
 		if (!canPreviewSource(this.terminalRows(), CHROME_ROWS)) {
@@ -327,14 +365,20 @@ export class AskOverlay implements Component, Focusable {
 		this.refresh();
 		this.deps.tui.requestRender();
 
-		this.deps
+		const notes: string[] = [];
+		this.pendingNotes = notes;
+		void this.deps
 			.ask(this.selection, question, controller.signal, (text) => {
 				this.streaming = text;
 				this.refresh();
 				this.deps.tui.requestRender();
+			}, (line) => {
+				notes.push(line);
+				this.refresh();
+				this.deps.tui.requestRender();
 			})
 			.then((answer) => {
-				this.history.push({ question, answer });
+				this.history.push({ question, answer, notes: notes.length ? notes : undefined });
 			})
 			.catch((error: unknown) => {
 				this.errorText = `Request failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -345,6 +389,7 @@ export class AskOverlay implements Component, Focusable {
 				this.abortRequested = false;
 				this.stopTimer();
 				this.streaming = "";
+				this.pendingNotes = [];
 				this.refresh();
 				this.deps.tui.requestRender();
 			});
@@ -402,7 +447,7 @@ export class AskOverlay implements Component, Focusable {
 		let body: string;
 		if (choice === "last") body = format(this.history[this.history.length - 1]);
 		else if (choice === "all") body = this.history.map(format).join("\n\n");
-		else body = `${this.selection}\n\n${this.history.map(format).join("\n\n")}`;
+		else body = `${this.selection || "(an attached image)"}\n\n${this.history.map(format).join("\n\n")}`;
 		// "last"/"all" deliberately do not quote the passage; the user chose not to carry it back.
 		const intro = choice === "with-source" ? `About this passage:\n` : `Side notes from the ask-selection overlay (${this.history.length} turn${this.history.length === 1 ? "" : "s"}):\n`;
 		this.deps.onInsert(`${intro}${body}`);
@@ -535,6 +580,7 @@ export class AskOverlay implements Component, Focusable {
 
 	private layout(width: number, rows: number): string[] {
 		const th = this.deps.theme;
+		this.lastWidth = width;
 		this.input.focused = this.focused;
 		if (width < 8 || rows < CHROME_ROWS) return this.input.render(width);
 		const innerWidth = width - 2;
@@ -590,10 +636,15 @@ export class AskOverlay implements Component, Focusable {
 
 		const tier = thinkingLabel(this.thinking);
 		const title = ` Ask about selection · ${formatModelRef(this.model)}${tier ? ` · ${tier}` : ""} `;
-		const dragLabel = " draggable ";
-		const dragHint = this.deps.tui.mode === "fullscreen" && innerWidth >= 26 ? dragLabel : "";
+		// The title (model, tier) is essential; the hints are decoration and only appear when they fit
+		// beside it, so a narrow box never truncates the model name.
+		const hints = [this.deps.tui.mode === "fullscreen" ? " draggable " : "", this.hideHint() ?? ""];
+		let right = "";
+		for (const hint of hints) {
+			if (hint && innerWidth - visibleWidth(title) - visibleWidth(right) >= visibleWidth(hint) + 4) right += hint;
+		}
 		return [
-			th.fg("borderAccent", `╭${this.rule(title, innerWidth - visibleWidth(dragHint))}${dragHint}╮`),
+			th.fg("borderAccent", `╭${this.rule(title, innerWidth - visibleWidth(right))}${right}╮`),
 			...body,
 			th.fg("borderAccent", `╰${this.rule(this.hint(overflow), innerWidth)}╯`),
 		];
@@ -607,7 +658,7 @@ export class AskOverlay implements Component, Focusable {
 
 	private inputHint(): string {
 		if (this.picker) return this.pickerKind === "insert" ? "type to filter" : "type to filter models";
-		if (!this.selection) return "paste the text to ask about";
+		if (!this.hasSource()) return `paste text, or ${keyLabel(this.deps.imagePasteShortcut)} an image`;
 		if (this.prefilled) return "Enter to send · type your own instead";
 		if (this.history.length === 0 && this.phase === "idle") return "Enter to explain, or type a question";
 		return "type a follow-up";
@@ -618,7 +669,8 @@ export class AskOverlay implements Component, Focusable {
 			? ` ↑↓ choose · Enter insert · Esc cancel `
 			: ` ↑↓ choose · Enter set · Esc cancel `;
 		const scroll = overflow ? ` · ↑↓/PgUp/PgDn scroll ` : "";
-		return ` Enter ask · ${MODEL_PICKER_LABEL} model · ${THINKING_PICKER_LABEL} thinking · Esc close · Ctrl+E insert${scroll}`;
+		// Esc first: in a narrow box the end of this line is what gets cut.
+		return ` Esc close · Enter ask · ${MODEL_PICKER_LABEL} model · ${keyLabel(this.deps.thinkingShortcut)} thinking · Ctrl+E insert · ${keyLabel(this.deps.minimizeShortcut)} hide${scroll}`;
 	}
 
 	/** One body row: │ text(pad) track │. The scrollbar is drawn on overflow; the thumb row uses the accent colour. */
@@ -632,13 +684,18 @@ export class AskOverlay implements Component, Focusable {
 
 	private selectionLines(textWidth: number, rowBudget: number): string[] {
 		const th = this.deps.theme;
-		if (!this.selection) return [th.fg("warning", "Nothing selected: paste the text you want explained")];
+		if (!this.selection) {
+			if (this.imageAttachments() > 0) return [th.fg("accent", `[image attached]`), th.fg("dim", "sent: image + this chat only")];
+			return [th.fg("warning", `Nothing selected: paste the text, or press ${keyLabel(this.deps.imagePasteShortcut)} for an image`)];
+		}
 		// Kept short on purpose: this line is what the user reads before pressing Enter, so it must survive a 40-column box.
 		const scope = th.fg("dim", this.deps.hasBackground ? "sent: selection + chat background" : "sent: passage + this chat only");
-		// 空间再小也保留发送范围提示：它是用户判断“要不要按回车”的依据
+		// Say so when the model can read files: it changes what this question may touch.
+		const toolsLine = this.deps.toolsEnabled && rowBudget >= 3 ? [th.fg("dim", "file tools on: read · list_dir · grep")] : [];
+		// The scope line survives at any size: it is what the user judges "press Enter?" by.
 		if (rowBudget === 1) return [scope];
 		const wrapped = this.selection.split("\n").flatMap((line) => wrapTextWithAnsi(line, Math.max(1, textWidth - 4)));
-		const shown = wrapped.slice(0, Math.min(SELECTION_PREVIEW_LINES, rowBudget - 1));
+		const shown = wrapped.slice(0, Math.max(1, Math.min(SELECTION_PREVIEW_LINES, rowBudget - 1 - toolsLine.length)));
 		const preview = shown.map((line, index) => {
 			const prefix = index === 0 ? "「" : " ";
 			if (index < shown.length - 1) return th.fg("muted", `${prefix}${line}`);
@@ -646,7 +703,7 @@ export class AskOverlay implements Component, Focusable {
 			const available = Math.max(0, textWidth - visibleWidth(prefix + suffix));
 			return th.fg("muted", `${prefix}${truncateToWidth(line, available, "")}${suffix}`);
 		});
-		return [...preview, th.fg("dim", scope)];
+		return [...preview, th.fg("dim", scope), ...toolsLine];
 	}
 
 	private elapsedSuffix(): string {
@@ -660,17 +717,49 @@ export class AskOverlay implements Component, Focusable {
 		const th = this.deps.theme;
 		const lines: string[] = [];
 		for (const exchange of this.history) {
-			lines.push(...wrapTextWithAnsi(`You: ${exchange.question}`, textWidth).map((line) => th.fg("accent", line)));
+			lines.push(...wrapTextWithAnsi(`You: ${displayQuestion(exchange.question, this.deps.cwd)}`, textWidth).map((line) => th.fg("accent", line)));
+			lines.push(...(exchange.notes ?? []).map((note) => th.fg("dim", `  ⤷ ${note}`)));
 			lines.push(...this.markdownLines(textOf(exchange.answer), textWidth - 2));
 			if (exchange.answer.stopReason === "aborted") lines.push(th.fg("dim", "(cancelled)"));
 			lines.push("");
 		}
 		if (this.phase === "streaming") {
-			lines.push(...wrapTextWithAnsi(`You: ${this.currentQuestion}`, textWidth).map((line) => th.fg("accent", line)));
+			lines.push(...wrapTextWithAnsi(`You: ${displayQuestion(this.currentQuestion, this.deps.cwd)}`, textWidth).map((line) => th.fg("accent", line)));
+			lines.push(...this.pendingNotes.map((note) => th.fg("dim", `  ⤷ ${note}`)));
 			if (this.streaming) lines.push(...this.markdownLines(this.streaming, textWidth - 2));
 			lines.push(th.fg("accent", `thinking${this.elapsedSuffix()} · Esc cancels ▌`));
 		}
 		if (this.errorText) lines.push(th.fg("error", this.errorText));
 		return lines;
+	}
+
+	/** Alt+V: store the clipboard image as a file and insert its path, exactly like pi's own editor. */
+	private async handlePasteImage(): Promise<void> {
+		const path = await this.deps.pasteImage();
+		if (!path) {
+			this.errorText = "No image on the clipboard, or image paste is not available here";
+		} else {
+			this.errorText = "";
+			// handleInput inserts at the cursor, which is what typing the path would do.
+			this.input.handleInput(`${path} `);
+		}
+		this.refresh();
+		this.deps.tui.requestRender();
+	}
+
+	/** How many image files the question in the box refers to. */
+	private imageAttachments(): number {
+		return extractImagePaths(this.input.getValue(), this.deps.cwd).images.length;
+	}
+
+	/** A source is a selected or pasted passage, or an image attached to the question. */
+	private hasSource(): boolean {
+		return Boolean(this.selection) || this.imageAttachments() > 0;
+	}
+
+	/** The "hide" label at the right end of the title bar, when there is room for it. */
+	private hideHint(): string | undefined {
+		if (this.lastWidth - 2 < 40) return undefined;
+		return ` ${keyLabel(this.deps.minimizeShortcut)} hide `;
 	}
 }
