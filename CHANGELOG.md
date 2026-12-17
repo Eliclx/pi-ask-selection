@@ -2,6 +2,7 @@
 
 ## [0.1.0]
 
+- Default shortcut is **Alt+Q** (plus the `/ask` command). Alt+A was not used because it is WeChat's screenshot key.
 - First release candidate: floating, draggable selection Q&A with multi-turn streaming that stays out of the main session.
 - Added one-key explanation, explicit paste for missing selections, and a source-scope hint before submission.
 - Model settings are stored in the user's Pi agent directory; the default follows the current main model.

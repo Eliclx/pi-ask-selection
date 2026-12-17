@@ -33,7 +33,7 @@ export type SaveResult = { ok: true } | { ok: false; error: string };
 export const DEFAULT_CONFIG: Readonly<AskSelectionConfig> = {
 	model: "current",
 	contextMessages: 3,
-	shortcut: "alt+a",
+	shortcut: "alt+q",
 	thinkingShortcut: "alt+t",
 };
 

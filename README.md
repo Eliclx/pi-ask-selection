@@ -1,6 +1,6 @@
 # Pi Ask Selection
 
-Select an answer in the Pi terminal, press **Alt+A**, and ask about it in a separate floating chat. Follow-ups stay in that chat; closing it does not add turns to the main session.
+Select an answer in the Pi terminal, press **Alt+Q**, and ask about it in a separate floating chat. Follow-ups stay in that chat; closing it does not add turns to the main session.
 
 > 0.1.0 release candidate. Tested against Pi 1.10.0. Not published to npm yet.
 
@@ -26,7 +26,7 @@ Sign in using `/login` in the separate agent directory if you want to make real 
 
 ## Use
 
-1. Drag across text in Pi's fullscreen transcript, then press **Alt+A** or run **`/ask`**.
+1. Drag across text in Pi's fullscreen transcript, then press **Alt+Q** or run **`/ask`**.
 2. Press **Enter** with an empty question to get a suggested plain-language explanation. The suggestion is shown in full above the input box: press **Enter** again to send it, or just start typing to replace it with your own question (typing replaces it rather than appending). Once the first turn has completed, blank Enter does not submit.
 3. Continue asking in the same box. It grows up to a viewport-dependent height limit, then scrolls.
 
@@ -57,14 +57,14 @@ Example (setting `model` to `current` restores the default):
 ```json
 {
   "model": "current",
-  "shortcut": "alt+a",
+  "shortcut": "alt+q",
   "thinkingShortcut": "alt+t",
   "thinkingLevel": "default",
   "contextMessages": 3
 }
 ```
 
-Use `provider/model-id` for a fixed model, e.g. `zai-coding-cn/glm-5.4` if your Pi catalog includes it. `thinkingLevel` is one of `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; the tiers a given model actually supports depend on the model (see above). `contextMessages` controls the number of recent text messages included alongside a matched source message. Run `/reload` after editing the file by hand.
+The opener shortcut defaults to `alt+q` (q for question); `alt+a` was deliberately avoided because WeChat uses it for screenshots. Use `provider/model-id` for a fixed model, e.g. `zai-coding-cn/glm-5.4` if your Pi catalog includes it. `thinkingLevel` is one of `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; the tiers a given model actually supports depend on the model (see above). `contextMessages` controls the number of recent text messages included alongside a matched source message. Run `/reload` after editing the file by hand.
 
 ## Privacy and compatibility
 
