@@ -80,13 +80,13 @@ export function overlayWidth(terminalColumns: number): number {
 	return clamp(Math.floor(terminalColumns * WIDTH_RATIO), MIN_WIDTH, MAX_WIDTH);
 }
 
-/** 框的高度上限：终端行数 × 60%，小屏时让出上下边距 */
+/** Height cap: 60% of the terminal rows, leaving a margin above and below on small screens. */
 export function overlayMaxHeight(terminalRows: number): number {
 	const high = Math.max(1, Math.min(terminalRows, 4), terminalRows - SCREEN_MARGIN_ROWS);
 	return clamp(Math.floor(terminalRows * HEIGHT_RATIO), Math.min(MIN_HEIGHT, high), high);
 }
 
-/** 实际高度 = 刚好包住内容，但不超过上限 */
+/** Actual height = just enough for the content, never above the cap. */
 
 /**
  * Whether the box can show at least one line of the source preview on a terminal of `rows` rows.

@@ -4,7 +4,7 @@
 
 - Read-only file tools for the side chat: `read` (text and image files), `list_dir`, `grep`. Credential paths are refused, each question gets at most 8 calls, and the transcript lists what was read. On by default; `tools: false` turns them off.
 - Images: **Alt+V** attaches the clipboard image like pi's own editor; image paths in a question are sent as images. With nothing selected, an image alone is a valid source.
-- **Alt+H** hides the overlay without closing it; **Alt+Q** or `/ask` restores it with its chat intact.
+- **Alt+H** is a toggle: it hides the overlay without closing it and, pressed again in the main editor, brings it back with its chat intact (**Alt+Q** and `/ask` still restore too). While hidden, a reminder line above the editor — `🙈 ask hidden · ✔ new answer · Alt+H restores · click to restore` — follows the hidden chat and can be clicked to restore.
 - Default shortcut is **Alt+Q** (plus the `/ask` command). Alt+A was not used because it is WeChat's screenshot key.
 - First release candidate: floating, draggable selection Q&A with multi-turn streaming that stays out of the main session.
 - Added one-key explanation, explicit paste for missing selections, and a source-scope hint before submission.

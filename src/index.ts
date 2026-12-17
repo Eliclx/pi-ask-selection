@@ -14,6 +14,8 @@ import { reasoningFor, type ThinkingChoice } from "./thinking_level.ts";
 import { AskOverlay } from "./ask_overlay.ts";
 import { normalizeImage, pasteClipboardImage } from "./clipboard_image.ts";
 import { assembleMessages, buildBackground, systemPromptFor, textOf, type Exchange } from "./context_builder.ts";
+import { HiddenIndicator, type HiddenIndicatorState } from "./hidden_indicator.ts";
+import { keyLabel } from "./key_label.ts";
 import {
 	formatModelRef,
 	loadConfig,
@@ -29,20 +31,29 @@ import { MAX_TOOL_CALLS, runSideTool, SIDE_TOOLS, toolResultMessage } from "./si
 
 type StreamOptions = Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[2];
 
+/** The widget above the editor that says the overlay is hidden, not closed. */
+const HIDDEN_WIDGET_KEY = "ask-selection-hidden";
+
 /** What one opener call needs to know about an overlay that is already open. */
 interface OverlayState {
 	handle: OverlayHandle | undefined;
 	/** Hidden by the user; the opener brings it back instead of opening a second one. */
 	minimized: boolean;
+	/** The hidden chat, for the reminder line: is a request running, how many answers, what is new. */
+	busy: boolean;
+	turns: number;
+	/** An answer arrived since the overlay was hidden. */
+	fresh: boolean;
+	activity: string | undefined;
 }
 
 export default function (pi: ExtensionAPI) {
 	const configPath = join(getAgentDir(), "ask-selection.json");
 	const config = loadConfig(configPath);
 	// One overlay per session: a hidden one is restored rather than duplicated.
-	const state: OverlayState = { handle: undefined, minimized: false };
+	const state: OverlayState = { handle: undefined, minimized: false, busy: false, turns: 0, fresh: false, activity: undefined };
 	const open = (ctx: ExtensionContext) => openOverlay(ctx, config, configPath, state);
-
+	
 	pi.registerShortcut(config.shortcut as Parameters<ExtensionAPI["registerShortcut"]>[0], {
 		description: "Ask about a selection in a separate overlay (nothing is added to the main session)",
 		handler: open,
@@ -53,6 +64,19 @@ export default function (pi: ExtensionAPI) {
 			await open(ctx);
 		},
 	});
+	// The key that hides the overlay inside it brings it back from the main editor: pi hands a focused
+	// overlay its keys first, so the two handlers never both see one press.
+	pi.registerShortcut(config.minimizeShortcut as KeyId, {
+		description: "Bring back the hidden ask overlay (the same key hides it inside the overlay)",
+		handler: (ctx) => {
+			if (state.minimized && state.handle) {
+				restoreOverlay(state, ctx.ui);
+				return;
+			}
+			ctx.ui.notify(`ask-selection: nothing is hidden — ${keyLabel(config.shortcut)} opens it`, "info");
+		},
+	});
+
 }
 
 async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, configPath: string, state: OverlayState): Promise<void> {
@@ -62,13 +86,13 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 	}
 	// A hidden overlay keeps its chat; bring it back rather than asking the user to start over.
 	if (state.minimized && state.handle) {
-		state.handle.setHidden(false);
-		state.handle.focus();
-		state.minimized = false;
+		restoreOverlay(state, ctx.ui);
 		return;
 	}
 	const initial = resolveModel(ctx, config.model);
 	if (!initial) return;
+	// A new chat: counts from the previous one must not leak into the reminder line.
+	Object.assign(state, { busy: false, turns: 0, fresh: false, activity: undefined });
 	// A model switch inside the overlay applies to the very next request, without /reload.
 	const live = { model: initial };
 	// Mirror the built-in picker: when the session is narrowed with --models/enabledModels, only list those.
@@ -123,13 +147,7 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 				pasteImage: pasteClipboardImage,
 				cwd: ctx.cwd,
 				minimizeShortcut: config.minimizeShortcut as KeyId,
-				onMinimize: () => {
-					if (!state.handle) return;
-					state.handle.setHidden(true);
-					state.handle.unfocus();
-					state.minimized = true;
-					ctx.ui.notify(`ask-selection: overlay hidden — ${config.shortcut} (or /ask) brings it back`, "info");
-				},
+				onMinimize: () => hideOverlay(state, ctx.ui, config),
 				onThinkingChange: (choice) => {
 					config.thinkingLevel = choice;
 					const saved = saveConfig({ thinkingLevel: choice }, configPath);
@@ -159,8 +177,24 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 					);
 					return true;
 				},
-				ask: (source, question, signal, onText, onActivity) =>
-					askModel(ctx, live.model, source, background, history, question, signal, onText, onActivity, config.thinkingLevel, config.tools),
+				ask: async (source, question, signal, onText, onActivity) => {
+					state.busy = true;
+					state.activity = undefined;
+					refreshIndicator(state, ctx.ui, config);
+					try {
+						return await askModel(ctx, live.model, source, background, history, question, signal, onText, (line) => {
+							state.activity = line;
+							onActivity(line);
+							refreshIndicator(state, ctx.ui, config);
+						}, config.thinkingLevel, config.tools);
+					} finally {
+						state.busy = false;
+						state.activity = undefined;
+						state.turns = history.length;
+						if (state.minimized) state.fresh = true;
+						refreshIndicator(state, ctx.ui, config);
+					}
+				},
 				onInsert: (text) => done(text),
 				onClose: () => done(null),
 			});
@@ -173,10 +207,55 @@ async function openOverlay(ctx: ExtensionContext, config: AskSelectionConfig, co
 			onHandle: (handle) => { state.handle = handle; },
 		},
 	);
+	// Closed for good: whatever the reminder said, there is nothing hidden any more.
+	hideIndicator(ctx.ui);
 	state.handle = undefined;
 	state.minimized = false;
 
 	if (inserted) ctx.ui.pasteToEditor(inserted);
+}
+
+/** Hide the overlay and leave the reminder line in its place. */
+function hideOverlay(state: OverlayState, ui: ExtensionContext["ui"], config: AskSelectionConfig): void {
+	if (!state.handle) return;
+	state.handle.setHidden(true);
+	state.handle.unfocus();
+	state.minimized = true;
+	state.fresh = false;
+	showIndicator(state, ui, config);
+}
+
+/** Show the overlay again where it was and take the reminder line away. */
+function restoreOverlay(state: OverlayState, ui: ExtensionContext["ui"]): void {
+	if (!state.handle) return;
+	state.handle.setHidden(false);
+	state.handle.focus();
+	state.minimized = false;
+	state.fresh = false;
+	hideIndicator(ui);
+}
+
+/** (Re)draw the reminder line from the current state; replacing the widget is how it updates. */
+function showIndicator(state: OverlayState, ui: ExtensionContext["ui"], config: AskSelectionConfig): void {
+	const read = (): HiddenIndicatorState => ({
+		busy: state.busy,
+		turns: state.turns,
+		fresh: state.fresh,
+		activity: state.activity,
+		restoreKey: keyLabel(config.minimizeShortcut),
+	});
+	ui.setWidget(HIDDEN_WIDGET_KEY, (_tui, theme) => new HiddenIndicator(read, (part, text) => theme.fg(part, text), () => restoreOverlay(state, ui)), {
+		placement: "aboveEditor",
+	});
+}
+
+/** Only while hidden: the line exists for exactly as long as the overlay is out of sight. */
+function refreshIndicator(state: OverlayState, ui: ExtensionContext["ui"], config: AskSelectionConfig): void {
+	if (state.minimized) showIndicator(state, ui, config);
+}
+
+function hideIndicator(ui: ExtensionContext["ui"]): void {
+	ui.setWidget(HIDDEN_WIDGET_KEY, undefined);
 }
 
 function toModelRefs(models: readonly Model<Api>[]): ModelRef[] {

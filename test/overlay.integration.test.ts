@@ -61,6 +61,10 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 	/** Behaviours receive the request too, so a scripted tool call can look at what was sent. */
 	const behaviours: Array<(signal: AbortSignal | undefined, request: Request) => AsyncGenerator> = [];
 	let openCount = 0;
+	const shortcuts = new Map<string, (ctx: unknown) => unknown>();
+	/** The fake extension UI keeps the current widget per key; a factory is invoked once, like pi does. */
+	const widgets = new Map<string, { lines?: string[]; component?: { render(width: number): string[] }; placement?: string }>();
+	const fakeTheme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text };
 	const context = {
 		mode: "tui",
 		cwd: directory,
@@ -85,10 +89,14 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 		ui: {
 			notify: (message: string) => { notices.push(message); },
 			pasteToEditor: (text: string) => { pasted.push(text); },
+			setWidget: (key: string, content: string[] | ((tui: unknown, theme: unknown) => { render(width: number): string[] }) | undefined, options?: { placement?: string }) => {
+				if (content === undefined) { widgets.delete(key); return; }
+				widgets.set(key, Array.isArray(content) ? { lines: content, placement: options?.placement } : { component: content(tui, fakeTheme) as { render(width: number): string[] }, placement: options?.placement });
+			},
 			custom: (factory: OverlayFactory, settings: { overlayOptions?: object; onHandle?: (handle: OverlayHandle) => void }) => new Promise((resolve) => {
 				openCount++;
 				const keybindings = new KeybindingsManager({}, join(directory, "keybindings.json"));
-				const component = factory(tui, options.realTheme ?? { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text } as never, keybindings as never, (value) => {
+				const component = factory(tui, options.realTheme ?? fakeTheme as never, keybindings as never, (value) => {
 					handle.hide();
 					resolve(value);
 				});
@@ -101,7 +109,7 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 			}),
 		},
 	};
-	register({ registerShortcut: noop, registerCommand: (_name, command) => {
+	register({ registerShortcut: (key: string, settings: { handler: (ctx: unknown) => unknown }) => { shortcuts.set(key, settings.handler); }, registerCommand: (_name, command) => {
 		open = async () => { await command.handler("", context as never); };
 	} } as Pick<ExtensionAPI, "registerShortcut" | "registerCommand"> as ExtensionAPI);
 	if (options.realTheme === undefined) initTheme("dark");
@@ -135,6 +143,12 @@ function setup(options: { scopedModels?: readonly { model: DemoModel }[]; realTh
 		write: (name: string, body: string | Buffer) => { writeFileSync(join(directory, name), body); },
 		isHidden: () => handle.isHidden(),
 		openCount: () => openCount,
+		/** What the main editor does when an extension shortcut fires: call the registered handler. */
+		shortcut: (key: string) => shortcuts.get(key)?.(context),
+		shortcutKeys: () => [...shortcuts.keys()],
+		widget: (key: string): string[] | undefined => { const w = widgets.get(key); if (!w) return undefined; return w.component ? w.component.render(tui.terminal.columns) : w.lines; },
+		widgetPlacement: (key: string) => widgets.get(key)?.placement,
+		widgetComponent: (key: string) => widgets.get(key)?.component as { handleMouse(event: unknown): unknown } | undefined,
 		settings: () => JSON.parse(readFileSync(join(directory, "ask-selection.json"), "utf8")),
 		close: () => {
 			tui.stop();
@@ -797,14 +811,112 @@ test("hide: Alt+H hides the overlay without losing the chat; the opener brings i
 	h.key("\x1bh");
 	await h.flush();
 	assert.equal(h.isHidden(), true, "the overlay is hidden, not closed");
-	assert.ok(h.notices.some((notice) => notice.includes("brings it back")), "the user is told how to get it back");
 	assert.equal(h.openCount(), 1);
 	// Pressing the opener again restores the same overlay instead of opening a second one.
 	await h.open();
 	assert.equal(h.isHidden(), false, "the overlay is back");
+	assert.equal(h.widget("ask-selection-hidden"), undefined, "the reminder line went away with the restore");
 	assert.equal(h.openCount(), 1, "no second overlay was created");
 	h.bounds();
 	assert.ok(h.screen().some((line) => line.includes("Answer line")), "the earlier answer is still there");
 	h.key("\x1b");
 	await opened;
+});
+
+test("hidden: Alt+H is a toggle — the same key in the main editor brings the overlay back", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\x1bh");
+	await h.flush();
+	assert.equal(h.isHidden(), true, "hidden from inside the overlay");
+	// pi gives a focused overlay its keys first; hidden, the main editor sees Alt+H and fires the registered shortcut.
+	assert.deepEqual(h.shortcutKeys(), ["alt+q", "alt+h"]);
+	await h.shortcut("alt+h");
+	await h.flush();
+	assert.equal(h.isHidden(), false, "restored from the main editor");
+	assert.equal(h.openCount(), 1, "no second overlay");
+	assert.equal(h.widget("ask-selection-hidden"), undefined, "nothing left to remind about");
+	// And the round trip can repeat.
+	h.key("\x1bh");
+	await h.flush();
+	assert.equal(h.isHidden(), true);
+	await h.shortcut("alt+h");
+	await h.flush();
+	assert.equal(h.isHidden(), false);
+	h.key("\x1b");
+	await opened;
+});
+
+test("hidden: the reminder line is there the whole time and names the key that restores", async () => {
+	const h = create();
+	assert.equal(h.widget("ask-selection-hidden"), undefined, "nothing is shown while nothing is hidden");
+	h.select(selectedText);
+	const opened = h.open();
+	h.behaviours.push(shortAnswer("All said."));
+	h.key("q"); h.key("\r");
+	// Let the answer land before hiding: then it is an old answer, not a new one.
+	await h.waitFor(() => h.screen().some((row) => row.includes("All said.")));
+	h.key("\x1bh");
+	await h.flush();
+	const line = h.widget("ask-selection-hidden")?.join("\n") ?? "";
+	assert.equal(h.widgetPlacement("ask-selection-hidden"), "aboveEditor", "where the eye goes before typing");
+	assert.ok(line.includes("ask hidden"), line);
+	assert.ok(line.includes("1 answer"), line);
+	assert.ok(line.includes("Alt+H restores"), line);
+	await h.open();
+	assert.equal(h.widget("ask-selection-hidden"), undefined, "gone once the overlay is back");
+	h.key("\x1b");
+	await opened;
+});
+
+test("hidden: the reminder follows the hidden chat — answering, then a new answer", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.behaviours.push(streamThenHang);
+	h.key("slow question"); h.key("\r");
+	await h.waitFor(() => h.requests.length === 1);
+	h.key("\x1bh"); // hide while the answer streams
+	await h.flush();
+	let line = h.widget("ask-selection-hidden")?.join("\n") ?? "";
+	assert.ok(line.includes("answering…"), line);
+	assert.ok(!/\d+ answer|new answer/.test(line), `no stale count while answering: ${line}`);
+	// The overlay is hidden, so the only way forward is the request finishing; end it the way the overlay would.
+	h.requests[0].signal?.dispatchEvent(new Event("abort"));
+	await h.waitFor(() => !(h.widget("ask-selection-hidden")?.join("").includes("answering") ?? true));
+	line = h.widget("ask-selection-hidden")?.join("\n") ?? "";
+	assert.ok(line.includes("✔ new answer"), line);
+	await h.shortcut("alt+h");
+	await h.flush();
+	assert.equal(h.isHidden(), false);
+	h.key("\x1b");
+	await opened;
+});
+
+test("hidden: a click on the reminder line restores the overlay", async () => {
+	const h = create();
+	h.select(selectedText);
+	const opened = h.open();
+	h.key("\x1bh");
+	await h.flush();
+	assert.equal(h.isHidden(), true);
+	const component = h.widgetComponent("ask-selection-hidden");
+	assert.ok(component, "the reminder is a component, so it can take the click");
+	// A drag over the line must not count; only a click does.
+	assert.equal(component.handleMouse({ type: "drag", button: "left", x: 3, y: 0 }), undefined);
+	assert.equal(h.isHidden(), true);
+	assert.deepEqual(component.handleMouse({ type: "click", button: "left", x: 3, y: 0 }), { handled: true });
+	await h.flush();
+	assert.equal(h.isHidden(), false, "restored by the click");
+	assert.equal(h.widget("ask-selection-hidden"), undefined);
+	h.key("\x1b");
+	await opened;
+});
+
+test("hidden: Alt+H with nothing hidden explains itself instead of doing nothing silently", async () => {
+	const h = create();
+	await h.shortcut("alt+h");
+	assert.ok(h.notices.some((notice) => notice.includes("nothing is hidden") && notice.includes("Alt+Q")), JSON.stringify(h.notices));
+	assert.equal(h.openCount(), 0, "it is not an opener");
 });

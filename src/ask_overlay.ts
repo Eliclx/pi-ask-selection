@@ -14,6 +14,7 @@ import { readPastedSelection } from "./selection.ts";
 import { displayQuestion, extractImagePaths } from "./question_images.ts";
 import { formatModelRef, parseModelSpec, type ModelRef } from "./config.ts";
 import { paintBackground } from "./surface_paint.ts";
+import { keyLabel } from "./key_label.ts";
 import { nextThinkingChoice, thinkingChoiceFromValue, thinkingOptions, thinkingLabel, type ThinkingChoice } from "./thinking_level.ts";
 import type { Model } from "@earendil-works/pi-ai";
 import type { KeyId } from "@earendil-works/pi-tui";
@@ -32,14 +33,14 @@ import {
 export interface AskOverlayDeps {
 	tui: TUI;
 	theme: Theme;
-	/** 选中片段；没检测到时为空串 */
+	/** The selected passage; an empty string when none was detected. */
 	selection: string;
 	hasBackground: boolean;
-	/** 标题栏拖动后的目标左上角；实际位置由 Pi 限位 */
+	/** Top-left corner after a title-bar drag; pi clamps the actual position. */
 	onMove: (row: number, col: number) => void;
-	/** 当前解释模型；标题行常驻显示 */
+	/** The model currently answering; shown in the title bar. */
 	model: ModelRef;
-	/** Alt+M 可切换的模型列表 */
+	/** Models Alt+M can switch to. */
 	models: ReadonlyArray<ModelRef>;
 	/** Resolves a model ref to pi's own model record, which knows which thinking levels it supports. */
 	lookupModel: (model: ModelRef) => Pick<Model<never>, "reasoning" | "thinkingLevelMap"> | undefined;
@@ -84,7 +85,7 @@ const QUICK_QUESTION = "Explain this passage in plain language, with a short exa
 const MODEL_PICKER_KEY = "alt+m";
 const MODEL_PICKER_LABEL = "Alt+M";
 const THINKING_PICKER_LABEL = "Alt+T";
-/** 这些键在模型列表里由列表自己处理（导航 / 确认），其余键进过滤输入框 */
+/** Keys the model list handles itself (navigation / confirm); every other key goes to its filter input. */
 const PICKER_LIST_KEYS = ["up", "down", "pageUp", "pageDown", "return", "enter"] as const;
 const TOO_SMALL_ERROR = "Terminal too small to show the source preview; enlarge the window and retry";
 type InsertChoice = "last" | "all" | "with-source";
@@ -95,23 +96,19 @@ const INSERT_LABELS: Record<InsertChoice, string> = {
 	"with-source": "the whole exchange + the source passage",
 };
 
-/** "alt+h" → "Alt+H", for hints that name a configured key. */
-function keyLabel(key: string): string {
-	return key.split("+").map((part) => (part === "alt" || part === "ctrl" || part === "shift" ? part[0].toUpperCase() + part.slice(1) : part.toUpperCase())).join("+");
-}
-
 const SELECTION_PREVIEW_LINES = 3;
-const CHROME_ROWS = 3; // 标题、输入、快捷键提示
+// Title bar, input line, key hints: the rows the transcript view does not get.
+const CHROME_ROWS = 3;
 const MARKDOWN_CACHE_MAX = 40;
-/** 滚动条占用：1 列轨道 + 1 列间隔 */
+/** Columns the scrollbar takes: a 1-column track plus a 1-column gap. */
 const SCROLLBAR_COLS = 2;
-/** 输入框前缀"❯ "的显示宽度 */
+/** Display width of the "❯ " input prefix. */
 const INPUT_PROMPT_WIDTH = 2;
-/** 浮层内的左边距：边框 1 列 + 空格 1 列（鼠标坐标换算用） */
+/** Left padding inside the overlay: 1 column of border plus 1 space (for mouse coordinates). */
 const INNER_LEFT_COLS = 2;
 
 export class AskOverlay implements Component, Focusable {
-	/** Focusable：TUI 写入，render 时传给子 Input（IME 光标定位依赖它） */
+	/** Focusable: written by the TUI and passed to the child Input on render (IME cursor positioning needs it). */
 	focused = false;
 
 	private readonly deps: AskOverlayDeps;
@@ -126,13 +123,13 @@ export class AskOverlay implements Component, Focusable {
 	private controller: AbortController | null = null;
 	private readonly markdownCache = new Map<string, { width: number; lines: string[] }>();
 	private view: { width: number; rows: number; focused: boolean; lines: string[] } | null = null;
-	/** 问答区滚动状态；geometry 在每次 layout 后更新，供按键 / 滚轮使用 */
+	/** Scroll state of the Q&A area; geometry is updated after every layout for keys / the wheel. */
 	private scrollTop = 0;
 	private followingEnd = true;
 	private geometry: ScrollGeometry = { contentHeight: 0, viewportHeight: 0, scrollTop: 0 };
-	/** 问答区在浮层内的起始行号（框头是第 0 行）；鼠标坐标换算用 */
+	/** Row where the Q&A area starts inside the overlay (the title is row 0); for mouse coordinates. */
 	private viewportRow = 0;
-	/** 模型选择列表；非 null 表示正在选模型 */
+	/** The model picker; non-null while it is open. */
 	private picker: SelectList | null = null;
 	private pickerCapacity = 0;
 	private pickerItems: SelectItem[] = [];
@@ -141,10 +138,10 @@ export class AskOverlay implements Component, Focusable {
 	/** Current reasoning tier, kept in sync with the host after each accepted change. */
 	private thinking: ThinkingChoice | undefined;
 	private pickerInitial = "";
-	/** 打开列表前输入框里的半截问题，关列表时还回去 */
+	/** The half-typed question from before the list opened; given back when it closes. */
 	private savedInput = "";
 	private titleGrab: { x: number; y: number } | undefined;
-	/** 已发出取消但请求还没收尾；此时再按 Esc 直接关框 */
+	/** Cancel was sent but the request has not finished; another Esc closes the overlay right away. */
 	private abortRequested = false;
 	/** The quick-explain question is sitting in the input box, waiting to be sent or edited. */
 	private prefilled = false;
@@ -220,7 +217,7 @@ export class AskOverlay implements Component, Focusable {
 		this.refresh();
 	}
 
-	/** 标题栏负责移动窗口；列表和问答区保留各自的鼠标操作。 */
+	/** The title bar moves the window; the list and the Q&A area keep their own mouse handling. */
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		const titleDrag = this.handleTitleDrag(event);
 		if (titleDrag) return titleDrag;
@@ -254,7 +251,7 @@ export class AskOverlay implements Component, Focusable {
 		}
 		if (!this.titleGrab) return undefined;
 		if (event.type === "drag" && event.button === "left") {
-			// screenX/Y 是屏幕坐标；扣除抓取偏移，拖动时标题不会跳到指针左上角。
+			// screenX/Y are screen coordinates; the grab offset keeps the title from jumping to the pointer's top-left corner.
 			this.deps.onMove(event.screenY - this.titleGrab.y, event.screenX - this.titleGrab.x);
 			return { handled: true, render: true };
 		}
@@ -307,13 +304,13 @@ export class AskOverlay implements Component, Focusable {
 		this.startedAt = undefined;
 	}
 
-	// ---------- 按键处理 ----------
+	// ---------- Keys ----------
 
-	/** Esc：流式回答中 = 取消本次请求（保留已收到的部分）；否则关闭 */
+	/** Esc: while streaming = cancel this request (what arrived so far is kept); otherwise close. */
 	private handleEscape(): void {
 		if (this.phase === "streaming") {
 			if (this.abortRequested) {
-				// 提供方没有响应取消：不要把用户锁在框里
+				// The provider ignored the cancel: do not lock the user into the box
 				this.deps.onClose();
 				return;
 			}
@@ -454,7 +451,7 @@ export class AskOverlay implements Component, Focusable {
 		this.deps.onClose();
 	}
 
-	/** 问答区滚动键：↑↓ 一行，PgUp/PgDn 一页，Ctrl+Home/End 到顶/到底（Home/End 留给输入框移动光标） */
+	/** Q&A scroll keys: ↑/↓ one line, PgUp/PgDn one page, Ctrl+Home/End to the top/bottom (Home/End stay with the input cursor). */
 	private handleScrollKey(data: string): boolean {
 		const viewport = this.geometry.viewportHeight;
 		if (matchesKey(data, "pageUp")) return this.applyPosition(scrollGeometryBy(this.geometry, -viewport));
@@ -468,7 +465,7 @@ export class AskOverlay implements Component, Focusable {
 		return false;
 	}
 
-	/** 应用新滚动位置；没变化就不重绘（按键仍算已处理） */
+	/** Apply a new scroll position; no repaint when it did not change (the key still counts as handled). */
 	private applyPosition(next: ReturnType<typeof scrollGeometryBy>): boolean {
 		if (next.scrollTop !== this.scrollTop || next.followingEnd !== this.followingEnd) {
 			this.scrollTop = next.scrollTop;
@@ -480,7 +477,7 @@ export class AskOverlay implements Component, Focusable {
 		return true;
 	}
 
-	// ---------- 模型列表 ----------
+	// ---------- Model list ----------
 
 	private openPicker(): void {
 		this.pickerItems = this.deps.models.map((ref) => ({ value: formatModelRef(ref), label: formatModelRef(ref) }));
@@ -536,7 +533,7 @@ export class AskOverlay implements Component, Focusable {
 		this.deps.tui.requestRender();
 	}
 
-	/** 列表打开时：Esc/Ctrl+C 关列表；导航和 Enter 给列表；其余进过滤框 */
+	/** While the list is open: Esc/Ctrl+C close it; navigation and Enter go to the list; the rest to the filter. */
 	private handlePickerInput(data: string): void {
 		const picker = this.picker;
 		if (!picker) return;
@@ -556,7 +553,7 @@ export class AskOverlay implements Component, Focusable {
 		this.deps.tui.requestRender();
 	}
 
-	// ---------- 渲染 ----------
+	// ---------- Rendering ----------
 
 	private refresh(): void {
 		this.view = null;
@@ -572,7 +569,7 @@ export class AskOverlay implements Component, Focusable {
 		const cached = this.markdownCache.get(key);
 		if (cached) return cached.lines;
 		const lines = [...new Markdown(text, 0, 0, getMarkdownTheme()).render(width)];
-		// 流式期间每个 delta 都是一个新 key，设个上限防止长回答撑爆缓存
+		// Every delta is a new key while streaming; cap the cache so a long answer cannot blow it up
 		if (this.markdownCache.size >= MARKDOWN_CACHE_MAX) this.markdownCache.clear();
 		this.markdownCache.set(key, { width, lines });
 		return lines;
@@ -602,7 +599,7 @@ export class AskOverlay implements Component, Focusable {
 		let overflow = false;
 		let thumb: ReturnType<typeof scrollbarThumb> = undefined;
 		if (this.picker) {
-			// 列表自带翻页信息行，这里只负责装进视口
+			// The list brings its own paging line; this only fits it into the viewport
 			visible = content.slice(0, viewport);
 		} else {
 			const settled = settleScroll(this.scrollTop, content.length, viewport, this.followingEnd);
@@ -650,7 +647,7 @@ export class AskOverlay implements Component, Focusable {
 		];
 	}
 
-	/** 顶部 / 底部横线：label 后用 ─ 补满。中文占 2 列，必须按显示宽度算 */
+	/** Top / bottom rule: ─ fills the rest after the label. CJK is 2 columns, so count display width. */
 	private rule(label: string, innerWidth: number): string {
 		const text = truncateToWidth(label, innerWidth);
 		return `${text}${"─".repeat(Math.max(0, innerWidth - visibleWidth(text)))}`;
@@ -712,7 +709,7 @@ export class AskOverlay implements Component, Focusable {
 		return seconds < 1 ? "" : ` ${seconds}s`;
 	}
 
-	/** 问答区全部内容行；裁剪由 layout 按视口做 */
+	/** Every content line of the Q&A area; layout trims them to the viewport. */
 	private transcriptLines(textWidth: number): string[] {
 		const th = this.deps.theme;
 		const lines: string[] = [];
