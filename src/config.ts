@@ -41,7 +41,9 @@ export type SaveResult = { ok: true } | { ok: false; error: string };
 export const DEFAULT_CONFIG: Readonly<AskSelectionConfig> = {
 	model: "current",
 	contextMessages: 3,
-	shortcut: "alt+q",
+	// alt+e, e for explain. Not alt+q: pi binds that on Windows and WSL ("restore queued messages")
+	// and lets an extension take it over silently. test/shortcut_conflicts.test.ts guards the defaults.
+	shortcut: "alt+e",
 	thinkingShortcut: "alt+t",
 	imagePasteShortcut: "alt+v",
 	minimizeShortcut: "alt+h",

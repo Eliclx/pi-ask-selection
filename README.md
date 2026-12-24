@@ -1,6 +1,6 @@
 # Pi Ask Selection
 
-Select an answer in the Pi terminal, press **Alt+Q**, and ask about it in a separate floating chat. Follow-ups stay in that chat; closing it does not add turns to the main session. With nothing selected, the subject is the assistant's last answer — **Alt+Q**, **Enter**, **Enter** explains what it just said.
+Select an answer in the Pi terminal, press **Alt+E**, and ask about it in a separate floating chat. Follow-ups stay in that chat; closing it does not add turns to the main session. With nothing selected, the subject is the assistant's last answer — **Alt+E**, **Enter**, **Enter** explains what it just said.
 
 > 0.1.0 release candidate. Tested against Pi 1.10.0. Not published to npm yet.
 
@@ -26,7 +26,7 @@ Sign in using `/login` in the separate agent directory if you want to make real 
 
 ## Use
 
-1. Drag across text in Pi's fullscreen transcript, then press **Alt+Q** or run **`/ask`**. Or skip the selection: with nothing selected the subject is the assistant's last answer, and **Tab** switches between the selection, the whole message it came from, the last answer, and the output of the last tool call.
+1. Drag across text in Pi's fullscreen transcript, then press **Alt+E** or run **`/ask`**. Or skip the selection: with nothing selected the subject is the assistant's last answer, and **Tab** switches between the selection, the whole message it came from, the last answer, and the output of the last tool call.
 2. Press **Enter** with an empty question to get a suggested plain-language explanation. The suggestion is shown in full above the input box: press **Enter** again to send it, or just start typing to replace it with your own question (typing replaces it rather than appending). Once the first turn has completed, blank Enter does not submit.
 3. Continue asking in the same box. It grows up to a viewport-dependent height limit, then scrolls.
 
@@ -36,7 +36,7 @@ Sign in using `/login` in the separate agent directory if you want to make real 
 | **Shift+Tab** | Cycle the explanation model's thinking level, exactly like in the main session. The list is the one *this model* supports, and wraps around through `provider default`. A model without reasoning says so instead of cycling. |
 | **Alt+T** | Open the thinking-level picker and pick a tier directly. |
 | **Alt+V** | Attach the clipboard image to the question, exactly like pi's own paste-image key (pi's binding is honoured too). The image is stored as a temporary file and its path is inserted; it is sent as an image next to your text. |
-| **Alt+H** | Hide the overlay without closing it, so the transcript behind it can be read — and, pressed again in the main editor, bring it back. A request in flight keeps running. **Alt+Q**, **`/ask`**, or a click on the reminder line restore it too. On wide terminals the `Alt+H hide` label at the right end of the title bar is a button for the same thing. |
+| **Alt+H** | Hide the overlay without closing it, so the transcript behind it can be read — and, pressed again in the main editor, bring it back. A request in flight keeps running. **Alt+E**, **`/ask`**, or a click on the reminder line restore it too. On wide terminals the `Alt+H hide` label at the right end of the title bar is a button for the same thing. |
 | **Esc** | Cancel a streamed answer, or close the idle overlay. If a provider ignores the cancel, a second **Esc** closes the overlay anyway. While waiting, the overlay shows how long the model has been thinking (`thinking 8s · Esc cancels`). |
 | **Tab** | Switch what the question is about: selection → whole message → last answer → last tool result (whichever exist), then back. The line above the question box says what is current and what Tab gives next. A pasted passage joins the list in front. |
 | **Ctrl+E** | After at least one answer: choose how much of the side chat to insert into the main editor as a draft, without sending it — the last answer only (default), just the code of the last answer (when it has a fenced block; inserted as is, no prose), the whole exchange, or the whole exchange plus the source passage. Before the first answer it does nothing. |
@@ -53,11 +53,11 @@ The overlay keeps the source passage, a line naming the subject and what Tab swi
 
 **File tools.** With `tools: true` (the default) the explanation model can call three read-only tools when that helps answer: `read` (a text file as numbered lines, or an image file as an image), `list_dir`, and `grep`. Nothing is executed and nothing is modified. Paths that hold credentials (`~/.ssh`, `~/.aws`, `.git`, `.env*`, key files, `~/.npmrc`, …) are refused before anything is opened, each question gets at most 8 tool calls, and the transcript shows every file the model read (`⤷ read src/a.ts (lines 1–40)`). Relative paths resolve to pi's working directory; on WSL a Windows path such as `E:\dir\file` is read from `/mnt/e/dir/file`.
 
-**Hidden, not closed.** While the overlay is hidden, a reminder line sits above the editor for exactly as long as the overlay is out of sight: `🙈 ask hidden · ✔ new answer: The bug is in utils.ts:42… · Alt+H restores · click to restore`. The middle part follows the hidden chat — `answering… (read src/a.ts)` while a request runs, `✔ new answer:` plus the answer's first line when one landed after you hid the overlay (cut to the width, dropped on a narrow terminal), `⚠ request failed` when it failed, otherwise how many answers it holds — so there is no way to forget the chat. **Alt+H** toggles: it hides from inside the overlay and restores from the main editor (pi gives a focused overlay its keys first, so one press never does both). With nothing hidden, **Alt+H** only says so; **Alt+Q** is the opener.
+**Hidden, not closed.** While the overlay is hidden, a reminder line sits above the editor for exactly as long as the overlay is out of sight: `🙈 ask hidden · ✔ new answer: The bug is in utils.ts:42… · Alt+H restores · click to restore`. The middle part follows the hidden chat — `answering… (read src/a.ts)` while a request runs, `✔ new answer:` plus the answer's first line when one landed after you hid the overlay (cut to the width, dropped on a narrow terminal), `⚠ request failed` when it failed, otherwise how many answers it holds — so there is no way to forget the chat. **Alt+H** toggles: it hides from inside the overlay and restores from the main editor (pi gives a focused overlay its keys first, so one press never does both). With nothing hidden, **Alt+H** only says so; **Alt+E** is the opener.
 
 **Images.** Press **Alt+V** to attach the clipboard image, or type the path of any png, jpg, gif or webp file into the question. The path is replaced by the image when the request is sent. With nothing selected, an attached image alone is a valid source. Whether the image can be understood depends on the model: a model without image input will say so or fail, and the overlay shows the provider's error with a line of advice (`Alt+M picks another model`). An image attached while the default subject is active is asked about on its own; press Tab first to ask about an image *and* a passage. Images stay with their question in later requests of the same chat.
 
-**First session.** A shortcut is not in any command list, so the first time pi starts after installation it shows one line saying what **Alt+Q** does. A marker file in the agent directory remembers that (`ask-selection.hint-shown`); `startupHint: false` in the config silences it before it ever appears.
+**First session.** A shortcut is not in any command list, so the first time pi starts after installation it shows one line saying what **Alt+E** does. A marker file in the agent directory remembers that (`ask-selection.hint-shown`); `startupHint: false` in the config silences it before it ever appears.
 
 **No selection?** Copy the passage, open the overlay, then use your terminal's normal paste action (for example **Ctrl+Shift+V** in Windows Terminal or many Linux terminals, **Cmd+V** on macOS). The first explicit paste becomes the source passage. It is previewed and is **not** submitted until you press Enter. Pi's plain/regular terminal mode uses this path too.
 
@@ -74,7 +74,7 @@ Example (setting `model` to `current` restores the default):
 ```json
 {
   "model": "current",
-  "shortcut": "alt+q",
+  "shortcut": "alt+e",
   "thinkingShortcut": "alt+t",
   "imagePasteShortcut": "alt+v",
   "minimizeShortcut": "alt+h",
@@ -85,7 +85,7 @@ Example (setting `model` to `current` restores the default):
 }
 ```
 
-The opener shortcut defaults to `alt+q` (q for question); `alt+a` was deliberately avoided because WeChat uses it for screenshots. Use `provider/model-id` for a fixed model, e.g. `zai-coding-cn/glm-5.4` if your Pi catalog includes it. `thinkingLevel` is one of `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; the tiers a given model actually supports depend on the model (see above). `contextMessages` controls the number of recent text messages included alongside a matched source message. `tools: false` turns the file tools off. `startupHint: false` skips the one-time hint. `imagePasteShortcut` and `minimizeShortcut` change the image-paste key and the hide/restore key (the latter works from the main editor as well). Run `/reload` after editing the file by hand.
+The opener shortcut defaults to `alt+e` (e for explain). `alt+q` was not used: it is pi's own key on Windows and WSL (restore queued messages), and pi lets an extension take a key over without a word. `alt+a` is WeChat's screenshot key. Use `provider/model-id` for a fixed model, e.g. `zai-coding-cn/glm-5.4` if your Pi catalog includes it. `thinkingLevel` is one of `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; the tiers a given model actually supports depend on the model (see above). `contextMessages` controls the number of recent text messages included alongside a matched source message. `tools: false` turns the file tools off. `startupHint: false` skips the one-time hint. `imagePasteShortcut` and `minimizeShortcut` change the image-paste key and the hide/restore key (the latter works from the main editor as well). Run `/reload` after editing the file by hand.
 
 ## Privacy and compatibility
 

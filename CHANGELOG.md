@@ -11,8 +11,8 @@
 - Fixed: images attached to a question were dropped from the context on follow-up requests.
 - Read-only file tools for the side chat: `read` (text and image files), `list_dir`, `grep`. Credential paths are refused, each question gets at most 8 calls, and the transcript lists what was read. On by default; `tools: false` turns them off.
 - Images: **Alt+V** attaches the clipboard image like pi's own editor; image paths in a question are sent as images. With nothing selected, an image alone is a valid source.
-- **Alt+H** is a toggle: it hides the overlay without closing it and, pressed again in the main editor, brings it back with its chat intact (**Alt+Q** and `/ask` still restore too). While hidden, a reminder line above the editor — `🙈 ask hidden · ✔ new answer · Alt+H restores · click to restore` — follows the hidden chat and can be clicked to restore.
-- Default shortcut is **Alt+Q** (plus the `/ask` command). Alt+A was not used because it is WeChat's screenshot key.
+- **Alt+H** is a toggle: it hides the overlay without closing it and, pressed again in the main editor, brings it back with its chat intact (**Alt+E** and `/ask` still restore too). While hidden, a reminder line above the editor — `🙈 ask hidden · ✔ new answer · Alt+H restores · click to restore` — follows the hidden chat and can be clicked to restore.
+- Default shortcut is **Alt+E** (e for explain), plus the `/ask` command. `alt+q` is pi's own key on Windows and WSL (restore queued messages) and `alt+a` is WeChat's screenshot key, so neither is used; a test checks the global defaults against pi's keybindings for both platform sets.
 - First release candidate: floating, draggable selection Q&A with multi-turn streaming that stays out of the main session.
 - Added one-key explanation, explicit paste for missing selections, and a source-scope hint before submission.
 - Model settings are stored in the user's Pi agent directory; the default follows the current main model.

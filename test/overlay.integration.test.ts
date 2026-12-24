@@ -841,7 +841,7 @@ test("hidden: Alt+H is a toggle — the same key in the main editor brings the o
 	await h.flush();
 	assert.equal(h.isHidden(), true, "hidden from inside the overlay");
 	// pi gives a focused overlay its keys first; hidden, the main editor sees Alt+H and fires the registered shortcut.
-	assert.deepEqual(h.shortcutKeys(), ["alt+q", "alt+h"]);
+	assert.deepEqual(h.shortcutKeys(), ["alt+e", "alt+h"]);
 	await h.shortcut("alt+h");
 	await h.flush();
 	assert.equal(h.isHidden(), false, "restored from the main editor");
@@ -927,7 +927,7 @@ test("hidden: a click on the reminder line restores the overlay", async () => {
 test("hidden: Alt+H with nothing hidden explains itself instead of doing nothing silently", async () => {
 	const h = create();
 	await h.shortcut("alt+h");
-	assert.ok(h.notices.some((notice) => notice.includes("nothing is hidden") && notice.includes("Alt+Q")), JSON.stringify(h.notices));
+	assert.ok(h.notices.some((notice) => notice.includes("nothing is hidden") && notice.includes("Alt+E")), JSON.stringify(h.notices));
 	assert.equal(h.openCount(), 0, "it is not an opener");
 });
 
